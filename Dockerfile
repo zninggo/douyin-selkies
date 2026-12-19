@@ -9,7 +9,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/douyin-selkies ./cmd/douyin-selkies
 
-FROM ghcr.io/selkies-project/selkies/base:main-ubuntu26.04
+FROM ghcr.io/selkies-project/selkies/base:main-ubuntu26.04@sha256:45b5ea7cf68e067a9ac118f6e4f865cd995ca97a10c66ec8223026e80ff37958
 
 USER 0
 SHELL ["/bin/sh", "-c"]
@@ -30,7 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && localedef -i zh_CN -f UTF-8 zh_CN.UTF-8 \
     && rm -rf /var/lib/apt/lists/*
 
-# Google Chrome (stable, amd64). The page needs a real Chromium with CDP.
+# Google Chrome (stable, amd64). Override CHROME_DEB_URL with a pinned versioned
+# archive when upgrading intentionally so rebuilds do not jump Chrome versions.
 ARG CHROME_DEB_URL="https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
 RUN curl -fsSL --connect-timeout 30 --max-time 600 -o /tmp/chrome.deb "$CHROME_DEB_URL" \
     && (dpkg -i /tmp/chrome.deb || (apt-get update && apt-get install -f -y && dpkg -i /tmp/chrome.deb)) \
