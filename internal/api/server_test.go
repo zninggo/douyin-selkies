@@ -13,12 +13,13 @@ import (
 )
 
 type fakeBackend struct {
-	writes int
-	lastOn bool
-	risk   bool
+	writes    int
+	lastOn    bool
+	risk      bool
+	signedOut bool
 }
 
-func (f *fakeBackend) SignedIn() bool { return true }
+func (f *fakeBackend) SignedIn() bool { return !f.signedOut }
 func (f *fakeBackend) Feed() ([]dy.Video, error) {
 	return []dy.Video{{ID: "1", Desc: "d", Author: "a", Likes: 3}}, nil
 }
@@ -112,6 +113,7 @@ func newTestServer(fb *fakeBackend) *Server {
 	lim.WriteMinInterval = time.Millisecond
 	lim.WriteJitter = 0
 	lim.ReadMinInterval = 0
+	lim.ReadJitter = 0
 	lim.BreakerCooldown = time.Minute
 	return &Server{Backend: fb, Gate: gate.New(lim)}
 }
@@ -172,9 +174,16 @@ func TestRiskTripsBreaker(t *testing.T) {
 	if fb.writes != 1 {
 		t.Fatalf("backend called %d times, want 1", fb.writes)
 	}
-	// reads still work while the breaker is open
-	if rec := do(t, s, "GET", "/v1/douyin/feed", "", ""); rec.Code != 200 {
-		t.Fatalf("read with open breaker: %d", rec.Code)
+	// reads are also blocked while the breaker is open to avoid escalating risk
+	if rec := do(t, s, "GET", "/v1/douyin/feed", "", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("read with open breaker: want 503, got %d %s", rec.Code, rec.Body.String())
+	}
+	// resetting the breaker restores reads
+	if rec := do(t, s, "POST", "/v1/gate/reset", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("gate reset: %d", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/v1/douyin/feed", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("read after reset: %d", rec.Code)
 	}
 }
 
@@ -216,8 +225,9 @@ func TestPersonalListsAndIM(t *testing.T) {
 	lim.WriteJitter = 0
 	lim.WritePerHour = 20
 	lim.ReadMinInterval = 0
+	lim.ReadJitter = 0
 	lim.ReadPerMinute = 100
-	s := &Server{Backend: fb, Gate: gate.New(lim), Token: "secret"}
+	s := &Server{Backend: fb, Gate: gate.New(lim), Token: "secret", AllowHighRiskIM: true}
 
 	for _, path := range []string{
 		"/v1/douyin/collected",
@@ -263,5 +273,63 @@ func TestPersonalListsAndIM(t *testing.T) {
 	}
 	if fb.writes != 6 {
 		t.Fatalf("expected 6 writes, got %d", fb.writes)
+	}
+}
+
+func TestHighRiskIMDisabledByDefault(t *testing.T) {
+	fb := &fakeBackend{}
+	s := newTestServer(fb)
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/v1/douyin/im/send", `{"chat_id":"c1","text":"hi"}`},
+		{"/v1/douyin/im/share", `{"video_id":"v1","target_id":"u1","dry":true}`},
+	} {
+		rec := do(t, s, "POST", tc.path, tc.body, "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s default: want 403, got %d %s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if fb.writes != 0 {
+		t.Fatalf("expected 0 writes when high-risk IM disabled, got %d", fb.writes)
+	}
+}
+
+func TestWriteRequiresSignedIn(t *testing.T) {
+	fb := &fakeBackend{signedOut: true}
+	s := newTestServer(fb)
+	rec := do(t, s, "POST", "/v1/douyin/like", `{"id":"1","on":true}`, "")
+	if rec.Code != http.StatusUnauthorized || fb.writes != 0 {
+		t.Fatalf("want 401 and 0 writes when signed out, got code=%d writes=%d body=%s", rec.Code, fb.writes, rec.Body.String())
+	}
+}
+
+func TestCommentLengthAndDedupe(t *testing.T) {
+	fb := &fakeBackend{}
+	s := newTestServer(fb)
+	tooLong := strings.Repeat("评", maxCommentRunes+1)
+	if rec := do(t, s, "POST", "/v1/douyin/comment", `{"video_id":"v1","text":"`+tooLong+`"}`, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("too long comment: want 400, got %d", rec.Code)
+	}
+	if rec := do(t, s, "POST", "/v1/douyin/comment", `{"video_id":"v1","text":"不错"}`, ""); rec.Code != http.StatusOK {
+		t.Fatalf("first comment: want 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(t, s, "POST", "/v1/douyin/comment", `{"video_id":"v1","text":"不错"}`, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate comment: want 409, got %d %s", rec.Code, rec.Body.String())
+	}
+	if fb.writes != 1 {
+		t.Fatalf("expected 1 write after dedupe, got %d", fb.writes)
+	}
+}
+
+func TestAdminOpsRateLimited(t *testing.T) {
+	fb := &fakeBackend{}
+	s := newTestServer(fb)
+	if rec := do(t, s, "POST", "/v1/douyin/guard/refresh", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("first guard refresh: want 200, got %d", rec.Code)
+	}
+	if rec := do(t, s, "POST", "/v1/douyin/guard/refresh", "", ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("rapid second guard refresh: want 429, got %d", rec.Code)
 	}
 }

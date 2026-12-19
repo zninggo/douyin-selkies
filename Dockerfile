@@ -62,8 +62,8 @@ ENV TZ="Asia/Shanghai" \
 
 RUN mkdir -p /config /opt/douyin-selkies \
     && chown ubuntu:ubuntu /config && usermod -d /config ubuntu
-COPY root/ /
-RUN chmod +x /douyin-selkies-start /scripts/start.sh
+COPY root/douyin-selkies-start /douyin-selkies-start
+RUN chmod +x /douyin-selkies-start
 VOLUME /config
 WORKDIR /config
 EXPOSE 6080 8790

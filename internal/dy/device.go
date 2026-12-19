@@ -3,6 +3,7 @@ package dy
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -542,13 +543,13 @@ func baseQuery() string {
 	d := currentDevice()
 	return "device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=190500&version_name=19.5.0&cookie_enabled=true" +
 		"&screen_width=" + itoa(d.ScreenWidth) + "&screen_height=" + itoa(d.ScreenHeight) +
-		"&browser_language=" + d.Language +
-		"&browser_platform=" + d.Platform +
-		"&browser_name=" + d.BrowserName +
-		"&browser_version=" + d.BrowserVersion +
-		"&browser_online=true&engine_name=Blink&engine_version=" + d.BrowserVersion +
-		"&os_name=" + d.OSName +
-		"&os_version=" + d.OSVersion +
+		"&browser_language=" + url.QueryEscape(d.Language) +
+		"&browser_platform=" + url.QueryEscape(d.Platform) +
+		"&browser_name=" + url.QueryEscape(d.BrowserName) +
+		"&browser_version=" + url.QueryEscape(d.BrowserVersion) +
+		"&browser_online=true&engine_name=Blink&engine_version=" + url.QueryEscape(d.BrowserVersion) +
+		"&os_name=" + url.QueryEscape(d.OSName) +
+		"&os_version=" + url.QueryEscape(d.OSVersion) +
 		"&cpu_core_num=" + itoa(d.CPUCores) +
 		"&device_memory=" + itoa(d.DeviceMemory) +
 		"&platform=PC"

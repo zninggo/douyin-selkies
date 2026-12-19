@@ -17,11 +17,23 @@ type CollectFolder struct {
 
 func (c *Client) CollectFolders() ([]CollectFolder, error) {
 	const path = "/aweme/v1/web/collects/list/"
+	const maxPages = 5
 	var folders []CollectFolder
 	seen := map[string]bool{}
-	for cursor := "0"; ; {
+	for cursor, page := "0", 0; page < maxPages; page++ {
+		if page > 0 {
+			paceBetweenRequests()
+		}
 		q := url.Values{"cursor": {cursor}, "count": {"20"}}
-		b, err := c.call("GET", path, q.Encode(), "")
+		var (
+			b   []byte
+			err error
+		)
+		if c.web != nil && c.preferPageReads.Load() {
+			b, err = c.pageGet(path, q.Encode())
+		} else {
+			b, err = c.call("GET", path, q.Encode(), "")
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -56,6 +68,7 @@ func (c *Client) CollectFolders() ([]CollectFolder, error) {
 		}
 		cursor = r.Cursor.String()
 	}
+	return folders, nil
 }
 
 func (c *Client) CreateCollectFolder(name string, public bool) (CollectFolder, error) {

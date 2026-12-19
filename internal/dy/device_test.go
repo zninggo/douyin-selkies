@@ -30,7 +30,7 @@ func TestSetDeviceIdentityDrivesQueryAndSigner(t *testing.T) {
 		t.Fatalf("UA = %q", got)
 	}
 	q := baseQuery()
-	for _, want := range []string{"screen_width=1280", "screen_height=800", "browser_platform=Linux x86_64", "browser_version=146.0.0.0", "os_name=Linux", "browser_language=zh-CN"} {
+	for _, want := range []string{"screen_width=1280", "screen_height=800", "browser_platform=Linux+x86_64", "browser_version=146.0.0.0", "os_name=Linux", "browser_language=zh-CN"} {
 		if !strings.Contains(q, want) {
 			t.Fatalf("query missing %q: %s", want, q)
 		}

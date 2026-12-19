@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -201,12 +203,16 @@ func (c *Client) PublishComment(req PublishCommentReq) (Comment, error) {
 	}
 
 	resolved := resolvePublishMentions(text, req.Mentions)
+	// Generate human-plausible dwell/typing timings instead of 0ms bot defaults.
+	runeCount := utf8.RuneCountInString(text)
+	sendCell := 1400 + mathrand.IntN(2600) + runeCount*(90+mathrand.IntN(140))
+	videoCell := sendCell + 4500 + mathrand.IntN(18000)
 	body := url.Values{
 		"aweme_id":               {req.VideoID},
 		"text":                   {text},
 		"text_extra":             {encodePublishTextExtra(resolved)},
-		"comment_send_celltime":  {"0"},
-		"comment_video_celltime": {"0"},
+		"comment_send_celltime":  {strconv.Itoa(sendCell)},
+		"comment_video_celltime": {strconv.Itoa(videoCell)},
 	}
 	if req.ReplyID != "" && req.ReplyID != "0" {
 		body.Set("reply_id", req.ReplyID)
@@ -276,7 +282,8 @@ const fetchInit = {
   },
   body: bodyStr,
 };`
-	js := reqPrefix + `
+	js := waitForSigningJS + `if (!signingReady) throw new Error("抖音网页签名尚未就绪，请稍后重试");
+` + reqPrefix + `
 const capEl = document.getElementById("captcha_container");
 const capBefore = capEl ? capEl.childElementCount : 0;
 const bodyBefore = document.body ? document.body.childElementCount : 0;
@@ -302,12 +309,13 @@ return await new Promise((resolve, reject) => {
   const iv = setInterval(() => {
     if (hasCaptcha()) finish({ http: 200, text: "", verify: true });
   }, 200);
-  const to = setTimeout(() => finish({ http: 200, text: "", verify: true }), 15000);
+  const to = setTimeout(() => finish({ http: 0, text: "", verify: false, timedOut: true }), 15000);
   fetch(u, fetchInit).then(async (r) => {
+    const verifyHdr = r.headers.get("x-vc-bdturing-parameters") || "";
     const text = await r.text();
     let code = null;
     try { code = JSON.parse(text).status_code; } catch {}
-    finish({ http: r.status, code, text, passport: r.headers.get("x-tt-verify-passport-decision") || "" });
+    finish({ http: r.status, code, text, verify: verifyHdr !== "", passport: r.headers.get("x-tt-verify-passport-decision") || "" });
   }).catch((e) => {
     if (!done) {
       done = true;
@@ -330,15 +338,15 @@ return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport:
 	if err != nil {
 		return Comment{}, err
 	}
-	var resp struct {
-		writeReply
-		Verify bool
-	}
+	var resp writeReply
 	if err := json.Unmarshal(b, &resp); err != nil {
 		return Comment{}, err
 	}
 	if resp.Verify {
 		return Comment{}, ErrVerify
+	}
+	if resp.TimedOut {
+		return Comment{}, errors.New("评论发送超时，结果未确认，请稍后刷新评论区确认")
 	}
 	if _, err := resp.outcome(); err != nil {
 		if pe, ok := err.(*PassportError); ok {

@@ -11,7 +11,9 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zninggo/douyin-selkies/internal/dy"
 	"github.com/zninggo/douyin-selkies/internal/gate"
@@ -63,9 +65,58 @@ type Backend interface {
 
 // Server is the HTTP API.
 type Server struct {
-	Backend Backend
-	Gate    *gate.Gate
-	Token   string
+	Backend         Backend
+	Gate            *gate.Gate
+	Token           string
+	AllowHighRiskIM bool // opt-in guard for /v1/douyin/im/send (webpack inject) and /v1/douyin/im/share (fetch/XHR hook)
+
+	adminMu    sync.Mutex
+	lastAdmin  time.Time
+	dedupeMu   sync.Mutex
+	recentText map[string]time.Time
+}
+
+const (
+	maxCommentRunes = 500
+	maxDMRunes      = 1000
+	dedupeWindow    = 10 * time.Minute
+	adminMinGap     = 2 * time.Second
+)
+
+func (s *Server) checkDuplicateText(scope, target, text string) bool {
+	key := scope + "\x00" + target + "\x00" + strings.TrimSpace(text)
+	now := time.Now()
+	s.dedupeMu.Lock()
+	defer s.dedupeMu.Unlock()
+	for k, ts := range s.recentText {
+		if now.Sub(ts) >= dedupeWindow {
+			delete(s.recentText, k)
+		}
+	}
+	if ts, ok := s.recentText[key]; ok && now.Sub(ts) < dedupeWindow {
+		return true
+	}
+	return false
+}
+
+func (s *Server) recordSentText(scope, target, text string) {
+	key := scope + "\x00" + target + "\x00" + strings.TrimSpace(text)
+	s.dedupeMu.Lock()
+	if s.recentText == nil {
+		s.recentText = make(map[string]time.Time)
+	}
+	s.recentText[key] = time.Now()
+	s.dedupeMu.Unlock()
+}
+
+func (s *Server) tryAdminOp() bool {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	if !s.lastAdmin.IsZero() && time.Since(s.lastAdmin) < adminMinGap {
+		return false
+	}
+	s.lastAdmin = time.Now()
+	return true
 }
 
 // Handler builds the mux.
@@ -120,8 +171,8 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.Token != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) != 1 {
+			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) != 1 {
 				writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
 				return
 			}
@@ -174,13 +225,23 @@ func (s *Server) read(w http.ResponseWriter, r *http.Request, fn func() (any, er
 		return e
 	})
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "upstream", err.Error())
+		code := http.StatusBadGateway
+		kind := "upstream"
+		if errors.Is(err, gate.ErrBreakerOpen) {
+			code = http.StatusServiceUnavailable
+			kind = "breaker_open"
+		}
+		writeErr(w, code, kind, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) write(w http.ResponseWriter, r *http.Request, fn func() (any, error)) {
+	if !s.Backend.SignedIn() {
+		writeErr(w, http.StatusUnauthorized, "not_signed_in", "尚未登录抖音，请先扫码登录并同步会话")
+		return
+	}
 	var out any
 	err := s.Gate.DoWrite(r.Context(), func() error {
 		var e error
@@ -377,17 +438,33 @@ func (s *Server) comment(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &b) {
 		return
 	}
-	if b.VideoID == "" || strings.TrimSpace(b.Text) == "" {
+	text := strings.TrimSpace(b.Text)
+	if b.VideoID == "" || text == "" {
 		writeErr(w, http.StatusBadRequest, "bad_request", "video_id and text required")
 		return
 	}
+	if utf8.RuneCountInString(text) > maxCommentRunes {
+		writeErr(w, http.StatusBadRequest, "bad_request", "评论内容过长（最多 500 字）")
+		return
+	}
+	if s.checkDuplicateText("comment", b.VideoID, text) {
+		writeErr(w, http.StatusConflict, "duplicate_content", "短时间内禁止对同一视频发送重复评论")
+		return
+	}
 	s.write(w, r, func() (any, error) {
-		c, err := s.Backend.PublishComment(b.VideoID, b.Text)
+		c, err := s.Backend.PublishComment(b.VideoID, text)
+		if err == nil {
+			s.recordSentText("comment", b.VideoID, text)
+		}
 		return map[string]any{"id": c.ID, "text": c.Text}, err
 	})
 }
 
 func (s *Server) loginOpen(w http.ResponseWriter, _ *http.Request) {
+	if !s.tryAdminOp() {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "会话管理操作过于频繁，请稍后再试")
+		return
+	}
 	if err := s.Backend.OpenLogin(); err != nil {
 		writeErr(w, http.StatusBadGateway, "browser", err.Error())
 		return
@@ -396,6 +473,10 @@ func (s *Server) loginOpen(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) sessionSync(w http.ResponseWriter, _ *http.Request) {
+	if !s.tryAdminOp() {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "会话管理操作过于频繁，请稍后再试")
+		return
+	}
 	if err := s.Backend.SyncFromPage(); err != nil {
 		writeErr(w, http.StatusBadGateway, "sync", err.Error())
 		return
@@ -576,6 +657,10 @@ func (s *Server) imChats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) imSend(w http.ResponseWriter, r *http.Request) {
+	if !s.AllowHighRiskIM {
+		writeErr(w, http.StatusForbidden, "high_risk_disabled", "私信发送会向页面 webpack 注入模块，默认已关闭；如确需启用请设置 DS_ALLOW_HIGH_RISK_IM=true")
+		return
+	}
 	var b struct {
 		ChatID string `json:"chat_id"`
 		Text   string `json:"text"`
@@ -583,11 +668,26 @@ func (s *Server) imSend(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &b) {
 		return
 	}
-	if b.ChatID == "" || strings.TrimSpace(b.Text) == "" {
+	text := strings.TrimSpace(b.Text)
+	if b.ChatID == "" || text == "" {
 		writeErr(w, http.StatusBadRequest, "bad_request", "chat_id and text required")
 		return
 	}
-	s.write(w, r, func() (any, error) { return s.Backend.SendDirectMessage(b.ChatID, b.Text) })
+	if utf8.RuneCountInString(text) > maxDMRunes {
+		writeErr(w, http.StatusBadRequest, "bad_request", "私信内容过长（最多 1000 字）")
+		return
+	}
+	if s.checkDuplicateText("dm", b.ChatID, text) {
+		writeErr(w, http.StatusConflict, "duplicate_content", "短时间内禁止向同一会话发送重复私信")
+		return
+	}
+	s.write(w, r, func() (any, error) {
+		msg, err := s.Backend.SendDirectMessage(b.ChatID, text)
+		if err == nil {
+			s.recordSentText("dm", b.ChatID, text)
+		}
+		return msg, err
+	})
 }
 
 func (s *Server) imShareFriends(w http.ResponseWriter, r *http.Request) {
@@ -598,6 +698,10 @@ func (s *Server) imShareFriends(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) imShare(w http.ResponseWriter, r *http.Request) {
+	if !s.AllowHighRiskIM {
+		writeErr(w, http.StatusForbidden, "high_risk_disabled", "分享接口会 Hook 页面 fetch/XMLHttpRequest 原型，易触发风控，默认已关闭；如确需启用请设置 DS_ALLOW_HIGH_RISK_IM=true")
+		return
+	}
 	var b struct {
 		VideoID  string `json:"video_id"`
 		TargetID string `json:"target_id"`
@@ -616,6 +720,10 @@ func (s *Server) imShare(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) guardRefresh(w http.ResponseWriter, _ *http.Request) {
+	if !s.tryAdminOp() {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "会话管理操作过于频繁，请稍后再试")
+		return
+	}
 	if err := s.Backend.RefreshGuard(); err != nil {
 		writeErr(w, http.StatusBadGateway, "guard", err.Error())
 		return

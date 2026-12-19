@@ -100,10 +100,16 @@ func (c *cdp) call(ctx context.Context, method string, params any, out any) erro
 	c.pending[id] = ch
 	c.mu.Unlock()
 	if err := wsjson.Write(ctx, c.conn, cdpRequest{ID: id, Method: method, Params: params}); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return err
 	}
 	select {
 	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return ctx.Err()
 	case reply, ok := <-ch:
 		if !ok {
@@ -134,8 +140,10 @@ func (c *cdp) evaluate(ctx context.Context, js string) ([]byte, error) {
 			Value json.RawMessage `json:"value"`
 		} `json:"result"`
 		ExceptionDetails *struct {
-			Text        string `json:"text"`
-			Description string `json:"exceptionDetails"`
+			Text      string `json:"text"`
+			Exception *struct {
+				Description string `json:"description"`
+			} `json:"exception"`
 		} `json:"exceptionDetails"`
 	}
 	err := c.call(ctx, "Runtime.evaluate", map[string]any{
@@ -148,8 +156,8 @@ func (c *cdp) evaluate(ctx context.Context, js string) ([]byte, error) {
 	}
 	if res.ExceptionDetails != nil {
 		msg := res.ExceptionDetails.Text
-		if res.ExceptionDetails.Description != "" {
-			msg = res.ExceptionDetails.Description
+		if res.ExceptionDetails.Exception != nil && res.ExceptionDetails.Exception.Description != "" {
+			msg = res.ExceptionDetails.Exception.Description
 		}
 		return nil, fmt.Errorf("page eval: %s", msg)
 	}

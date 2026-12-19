@@ -216,6 +216,8 @@ type writeReply struct {
 	Code     *int
 	Text     string
 	Passport string // x-tt-verify-passport-decision, when Douyin sent one
+	Verify   bool   // captcha modal mounted or x-vc-bdturing-parameters returned
+	TimedOut bool   `json:"timedOut"` // fetch did not finish before JS timeout
 }
 
 func parseWriteReply(b []byte) (writeReply, error) {
@@ -228,6 +230,10 @@ func parseWriteReply(b []byte) (writeReply, error) {
 // errRetry for an answer worth trying again.
 func (r writeReply) outcome() ([]byte, error) {
 	switch {
+	case r.Verify:
+		return nil, ErrVerify
+	case r.TimedOut:
+		return nil, errors.New("写请求超时，结果未确认，请稍后核对后再决定是否重试")
 	case r.HTTP == 200 && r.Code != nil && *r.Code == 0:
 		return []byte(r.Text), nil
 	case r.Code != nil && *r.Code == 8:
@@ -266,9 +272,10 @@ func (c *Client) write(path, body string) error {
 }
 
 // post sends a POST to a write endpoint, with query and a body of type,
-// from the page, and saves the cookies it leaves renewed.
+// from the page, and saves the cookies it leaves renewed. Never auto-retry
+// writes: retrying on 403/risk hammers Douyin and risks duplicate actions.
 func (c *Client) post(path, query, body, typ string) error {
-	return c.send(path, query, body, typ, 3)
+	return c.send(path, query, body, typ, 1)
 }
 
 // send is post, tried up to tries times, with interactive priority and cookie sync.
@@ -323,11 +330,44 @@ func (c *Client) sendResult(endpoint, query, body, typ string, tries int, intera
 		js += waitForSigningJS + `if (!signingReady) throw new Error("抖音网页签名尚未就绪，请稍后重试");
 `
 	}
-	js += `const r = await fetch(u, { method: "POST", credentials: "include", headers: { "content-type": type }, body });
-const t = await r.text();
-let code = null;
-try { code = JSON.parse(t).status_code; } catch {}
-return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport: r.headers.get("x-tt-verify-passport-decision") || "" };`
+	js += `const capEl = document.getElementById("captcha_container");
+const capBefore = capEl ? capEl.childElementCount : 0;
+const hasCaptcha = () => {
+  if (capEl && capEl.childElementCount > capBefore) return true;
+  if (document.querySelector(".captcha_verify_container, .vc-captcha-verify-container, #secsdk-captcha-drag-wrapper, iframe[src*='/verifycenter/captcha/'], #vc_captcha_wrapper")) return true;
+  return [...document.querySelectorAll("#uc-second-verify *, .second-verify-mask, [class*='second_verify_mask'], [class*='face_auth_mask'], .vc-second-valid-container, .vc-second-valid-mask")].some(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === "visible";
+  });
+};
+return await new Promise((resolve, reject) => {
+  let done = false;
+  const finish = (v) => {
+    if (done) return;
+    done = true;
+    clearInterval(iv);
+    clearTimeout(to);
+    resolve(v);
+  };
+  const iv = setInterval(() => {
+    if (hasCaptcha()) finish({ http: 200, code: null, text: "", passport: "", verify: true });
+  }, 200);
+  const to = setTimeout(() => finish({ http: 0, code: null, text: "", passport: "", verify: false, timedOut: true }), 15000);
+  fetch(u, { method: "POST", credentials: "include", headers: { "content-type": type }, body }).then(async (r) => {
+    const verifyHdr = r.headers.get("x-vc-bdturing-parameters") || "";
+    const t = await r.text();
+    let code = null;
+    try { code = JSON.parse(t).status_code; } catch {}
+    finish({ http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport: r.headers.get("x-tt-verify-passport-decision") || "", verify: verifyHdr !== "" });
+  }).catch((e) => {
+    if (!done) {
+      done = true;
+      clearInterval(iv);
+      clearTimeout(to);
+      reject(e);
+    }
+  });
+});`
 	var r writeReply
 	for try := range tries {
 		if try > 0 {
@@ -366,27 +406,24 @@ return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport:
 	return nil, fmt.Errorf("抖音没接受（HTTP %d）：%.200s", r.HTTP, r.Text)
 }
 
-// pageGet reads path with query from the page, whose scripts sign it as
-// theirs: a read Douyin holds back from the client for its verification
-// (ErrVerify) it gives the page once the page has passed it (2026-11-19,
-// replies: passed in the page, the client's next ask was held back again).
-// Because pageGet runs in the hidden WebView, verifyCenter can intercept fetch
-// and mount an invisible captcha modal that holds fetch pending; polling for
-// captcha DOM changes and bounding the wait returns ErrVerify promptly instead
-// of stalling writeGate for 30s. Douyin's pages always hold a hidden
-// iframe#nocaptcha-container (src …/rc-verifycenter/rmc-nocaptcha/…), which is
-// no captcha: only the captcha's own iframe (…/verifycenter/captcha/v2) or its
-// frameless wrapper counts (2026-11-24, measured on www.douyin.com and signPage).
+// pageGet reads path with query from the page, whose scripts sign it as theirs.
 func (c *Client) pageGet(path, query string) ([]byte, error) {
+	return c.pageCall("GET", path, query, "")
+}
+
+// pageCall performs a GET or form POST to www.douyin.com inside Chrome's real
+// page context so TLS/HTTP2 fingerprints, cookies, and SDK signatures match
+// the live browser session.
+func (c *Client) pageCall(method, path, query, body string) ([]byte, error) {
 	writeGate.lock(true)
 	defer writeGate.unlock()
 	if c.web == nil {
 		return nil, ErrVerify
 	}
-	args, _ := json.Marshal("https://www.douyin.com" + pagePath(path, query))
+	args, _ := json.Marshal([]string{"https://www.douyin.com" + pagePath(path, query), method, body})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	b, err := c.web.Eval(ctx, "const url = "+string(args)+`;
+	b, err := c.web.Eval(ctx, waitForSigningJS+"const [url, method, body] = "+string(args)+`;
 const capEl = document.getElementById("captcha_container");
 const capBefore = capEl ? capEl.childElementCount : 0;
 const bodyBefore = document.body ? document.body.childElementCount : 0;
@@ -404,6 +441,10 @@ const hasCaptcha = () => {
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === "visible";
   });
 };
+const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+const init = method === "POST"
+  ? { method: "POST", credentials: "include", headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8" }, body, signal: ctrl ? ctrl.signal : undefined }
+  : { credentials: "include", signal: ctrl ? ctrl.signal : undefined };
 return await new Promise((resolve, reject) => {
   let done = false;
   const finish = (v) => {
@@ -414,12 +455,19 @@ return await new Promise((resolve, reject) => {
     resolve(v);
   };
   const iv = setInterval(() => {
-    if (hasCaptcha()) finish({ http: 200, text: "", verify: true });
+    if (hasCaptcha()) {
+      if (ctrl) ctrl.abort();
+      finish({ http: 200, text: "", verify: true });
+    }
   }, 200);
-  const to = setTimeout(() => finish({ http: 200, text: "", verify: true }), 10000);
-  fetch(url, { credentials: "include" }).then(async (r) => {
+  const to = setTimeout(() => {
+    if (ctrl) ctrl.abort();
+    finish({ http: 0, text: "", verify: false, timedOut: true });
+  }, 10000);
+  fetch(url, init).then(async (r) => {
+    const verifyHdr = r.headers.get("x-vc-bdturing-parameters") || "";
     const text = await r.text();
-    finish({ http: r.status, text });
+    finish({ http: r.status, text, verify: verifyHdr !== "" });
   }).catch((e) => {
     if (!done) {
       done = true;
@@ -433,16 +481,19 @@ return await new Promise((resolve, reject) => {
 		return nil, err
 	}
 	var r struct {
-		HTTP   int
-		Text   string
-		Verify bool
+		HTTP     int
+		Text     string
+		Verify   bool
+		TimedOut bool `json:"timedOut"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
 	}
 	switch {
 	case r.Verify:
-		return nil, ErrVerify // hidden page mounted or stalled on verification captcha
+		return nil, ErrVerify // page mounted, stalled, or returned verify header
+	case r.TimedOut:
+		return nil, fmt.Errorf("dy: %s 请求超时", path)
 	case r.HTTP == 403 && path == videoDetailPath:
 		return nil, &VideoForbiddenError{SignedIn: hasLoggedInOrTicketGuardCookie(c.cookies().cookie)}
 	case r.HTTP != 200:
@@ -456,7 +507,15 @@ return await new Promise((resolve, reject) => {
 
 // pagePath is path with query as the page asks it.
 func pagePath(path, query string) string {
-	return path + "?device_platform=webapp&aid=6383&channel=channel_pc_web&" + query
+	aid := "6383"
+	if path == "/aweme/v1/web/im/strategy/config" || path == "/aweme/v1/web/im/resource/list/aggregation/" {
+		aid = "1128"
+	}
+	base := path + "?device_platform=webapp&aid=" + aid + "&channel=channel_pc_web"
+	if query != "" {
+		return base + "&" + query
+	}
+	return base
 }
 
 // SyncCookies saves the page's current douyin.com cookies when they hold a login.
@@ -505,7 +564,8 @@ return { ticket: sd.ticket, ts_sign: sd.ts_sign, private_key: cd.ec_privateKey, 
 
 // SetLiked likes the video with the given ID, or takes the like back.
 func (c *Client) SetLiked(id string, on bool) error {
-	return c.write("/aweme/v1/web/commit/item/digg/", fmt.Sprintf("aweme_id=%s&item_type=0&type=%d", id, b2i(on)))
+	body := url.Values{"aweme_id": {id}, "item_type": {"0"}, "type": {strconv.Itoa(b2i(on))}}.Encode()
+	return c.write("/aweme/v1/web/commit/item/digg/", body)
 }
 
 func (c *Client) MarkNotInterested(id string) error {
@@ -526,7 +586,8 @@ func (c *Client) SetRecommended(id string, on bool) error {
 // SetSaved saves the item with the given ID (收藏), or takes it out;
 // awemeType is its Video.AwemeType, 68 for a 图文 post.
 func (c *Client) SetSaved(id string, awemeType int, on bool) error {
-	return c.write("/aweme/v1/web/aweme/collect/", fmt.Sprintf("action=%d&aweme_id=%s&aweme_type=%d", b2i(on), id, awemeType))
+	body := url.Values{"action": {strconv.Itoa(b2i(on))}, "aweme_id": {id}, "aweme_type": {strconv.Itoa(awemeType)}}.Encode()
+	return c.write("/aweme/v1/web/aweme/collect/", body)
 }
 
 // SetFollowed follows or unfollows a user (type 1 follows, 0 unfollows) through
@@ -536,7 +597,7 @@ func (c *Client) SetFollowed(uid, _ string, on bool) (int, error) {
 		return 0, errors.New("缺少作者 UID")
 	}
 	body := url.Values{"user_id": {uid}, "type": {strconv.Itoa(b2i(on))}}
-	b, err := c.sendResult(followEndpoint, "", body.Encode(), form, 3, true, true)
+	b, err := c.sendResult(followEndpoint, "", body.Encode(), form, 1, true, true)
 	if err != nil {
 		return 0, err
 	}
@@ -584,7 +645,7 @@ func (c *Client) SetCommentLiked(videoID, cid string, reply, on bool) error {
 // Video.AwemeType.
 func (c *Client) Watched(id, authorUID string, awemeType int) error {
 	q := url.Values{"author_id": {authorUID}, "aweme_id": {id}}
-	if err := c.sendOpt("/aweme/v1/web/history/write/", "", q.Encode(), form, 3, false, false); err != nil {
+	if err := c.sendOpt("/aweme/v1/web/history/write/", "", q.Encode(), form, 1, false, false); err != nil {
 		return err
 	}
 	// Best effort, once: Douyin answers most videos' play with nothing, its
@@ -691,9 +752,15 @@ func (c *Client) ShareFriends() ([]Sharee, error) {
 		seen[u.SecUID] = true
 		byStatus[u.FollowStatus] = append(byStatus[u.FollowStatus], u.sharee())
 	}
+	if len(userIDs) > 0 {
+		paceBetweenRequests()
+	}
 	users, err := c.imUsers(userIDs)
 	if err != nil {
 		return nil, err
+	}
+	if len(groupIDs) > 0 {
+		paceBetweenRequests()
 	}
 	groups, err := c.imGroups(groupIDs)
 	if err != nil {
@@ -772,7 +839,19 @@ func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
 	if err != nil {
 		return err
 	}
-	defer c.web.Load(context.Background(), "", false) // hidden again, where it is
+	// shareJS monkey-patches window.fetch and XMLHttpRequest.prototype to read
+	// the IM receipt. Always reset the page to a clean document afterward so
+	// subsequent writes never run inside a hooked environment (which triggers
+	// 403 / session revocation).
+	defer func() {
+		resetCtx, cancelReset := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelReset()
+		if r, ok := c.web.(interface{ ResetPage(context.Context) error }); ok {
+			_ = r.ResetPage(resetCtx)
+		} else {
+			_ = c.web.Load(resetCtx, "https://www.douyin.com/", false)
+		}
+	}()
 	var groupID string
 	if to.Group {
 		groupID = to.ID

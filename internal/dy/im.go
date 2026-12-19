@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,17 +118,20 @@ func imRequest(cmd int, seq, inboxType uint64, body pb) pb {
 // reply's body for it.
 func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 	req := imRequest(cmd, uint64(10000+c.imSeq.Add(1)), 1, body)
-	// Reads use the Go client's Windows UA. Sends use the page's navigator.
 	for _, kv := range [][2]string{{"user_agent", deviceUA()}, {"cookie_enabled", "true"}, {"browser_language", currentDevice().Language}, {"browser_platform", currentDevice().Platform}} {
 		req = req.bytes(15, pb(nil).str(1, kv[0]).str(2, kv[1]))
+	}
+	if c.web != nil && c.preferPageReads.Load() {
+		return c.pageIMCall(path, cmd, req)
 	}
 	hr, err := http.NewRequest("POST", "https://imapi.douyin.com"+path, bytes.NewReader(req))
 	if err != nil {
 		return nil, err
 	}
+	applyBrowserHeaders(hr.Header, http.MethodPost)
+	hr.Header.Set("Sec-Fetch-Site", "same-site")
 	hr.Header.Set("Content-Type", "application/x-protobuf")
 	hr.Header.Set("Accept", "application/x-protobuf")
-	hr.Header.Set("User-Agent", deviceUA())
 	hr.Header.Set("Referer", "https://www.douyin.com/")
 	hr.Header.Set("Cookie", c.requestCookies().cookie)
 	resp, err := c.http.Do(hr)
@@ -145,6 +149,86 @@ func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 		return nil, fmt.Errorf("dy: %s %s", path, resp.Status)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return nil, err
+	}
+	return imReply(path, cmd, b)
+}
+
+// pageIMCall sends an IM read protobuf through Chrome's real page fetch so it
+// shares the browser's TLS/HTTP2 fingerprint and cookie jar.
+func (c *Client) pageIMCall(path string, cmd int, req pb) ([]byte, error) {
+	writeGate.lock(true)
+	defer writeGate.unlock()
+	args, _ := json.Marshal([]string{"https://imapi.douyin.com" + path, base64.StdEncoding.EncodeToString(req)})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	raw, err := c.web.Eval(ctx, waitForSigningJS+"const [url, payload] = "+string(args)+`;
+const bytes = Uint8Array.from(atob(payload), c => c.charCodeAt(0));
+const capEl = document.getElementById("captcha_container");
+const capBefore = capEl ? capEl.childElementCount : 0;
+const hasCaptcha = () => {
+  if (capEl && capEl.childElementCount > capBefore) return true;
+  if (document.querySelector(".captcha_verify_container, .vc-captcha-verify-container, #secsdk-captcha-drag-wrapper, iframe[src*='/verifycenter/captcha/'], #vc_captcha_wrapper")) return true;
+  return [...document.querySelectorAll("#uc-second-verify *, .second-verify-mask, [class*='second_verify_mask'], [class*='face_auth_mask'], .vc-second-valid-container, .vc-second-valid-mask")].some(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === "visible";
+  });
+};
+return await new Promise((resolve, reject) => {
+  let done = false;
+  const finish = (v) => {
+    if (done) return;
+    done = true;
+    clearInterval(iv);
+    clearTimeout(to);
+    resolve(v);
+  };
+  const iv = setInterval(() => {
+    if (hasCaptcha()) finish({ http: 200, verify: true, body: "" });
+  }, 200);
+  const to = setTimeout(() => finish({ http: 200, verify: true, body: "" }), 15000);
+  fetch(url, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/x-protobuf", "Accept": "application/x-protobuf" },
+    body: bytes
+  }).then(async (r) => {
+    const verify = (r.headers.get("x-vc-bdturing-parameters") || "") !== "";
+    const buf = new Uint8Array(await r.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+    finish({ http: r.status, verify, body: btoa(bin) });
+  }).catch((e) => {
+    if (!done) {
+      done = true;
+      clearInterval(iv);
+      clearTimeout(to);
+      reject(e);
+    }
+  });
+});`)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		HTTP   int    `json:"http"`
+		Verify bool   `json:"verify"`
+		Body   string `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if out.HTTP == http.StatusUnauthorized {
+		return nil, ErrNeedLogin
+	}
+	if out.Verify {
+		return nil, ErrVerify
+	}
+	if out.HTTP != 200 {
+		return nil, fmt.Errorf("dy: %s HTTP %d", path, out.HTTP)
+	}
+	b, err := base64.StdEncoding.DecodeString(out.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -236,11 +320,14 @@ func (c *Client) Chats() ([]Chat, error) {
 	var chats []Chat
 	byID := map[string]int{}
 	var cursor uint64
-	for range 10 { // pages, which one has held all so far
+	const maxInitPages = 5
+	for page := range maxInitPages { // cap pages and pace between them to avoid burst throttling
+		paceBetweenRequests()
 		// The cursor is the body's field 1, the page size its field 3; field 2
 		// is ignored, and sending the cursor there fetched the first page
 		// again and again (issue #68). The first page has no field 1: a 0
 		// there gets no conversations.
+		_ = page
 		body := pb(nil)
 		if cursor != 0 {
 			body = body.uint(1, cursor)
@@ -285,6 +372,9 @@ func (c *Client) Chats() ([]Chat, error) {
 		sort.SliceStable(chats[i].Msgs, func(a, b int) bool { return chats[i].Msgs[a].Time.Before(chats[i].Msgs[b].Time) })
 	}
 	sort.SliceStable(chats, func(a, b int) bool { return last(chats[a]).After(last(chats[b])) })
+	if len(chats) > 0 {
+		paceBetweenRequests()
+	}
 	return chats, c.names(chats)
 }
 
@@ -947,7 +1037,12 @@ func (u imUser) sharee() Sharee {
 // left every chat of a long inbox nameless (#134).
 func (c *Client) imUsers(ids []string) (map[string]imUser, error) {
 	out := make(map[string]imUser, len(ids))
+	batchIdx := 0
 	for batch := range slices.Chunk(ids, 40) {
+		if batchIdx > 0 {
+			paceBetweenRequests()
+		}
+		batchIdx++
 		list, _ := json.Marshal(batch)
 		var r struct {
 			status

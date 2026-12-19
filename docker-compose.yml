@@ -10,8 +10,9 @@ services:
     devices:
       - /dev/dri:/dev/dri
     ports:
-      # noVNC web desktop for manual login / captcha handling.
-      - "${NOVNC_PORT:-6080}:6080"
+      # noVNC web desktop (dual HTTP+HTTPS) for manual login / captcha handling.
+      # Bound to loopback by default; set NOVNC_BIND=0.0.0.0 only on a trusted LAN/VPN.
+      - "${NOVNC_BIND:-127.0.0.1}:${NOVNC_PORT:-6080}:6080"
       # API is bound to host loopback only by default; set DS_API_TOKEN before exposing it.
       - "127.0.0.1:${API_PORT:-8790}:8790"
     restart: unless-stopped
@@ -24,15 +25,21 @@ services:
       - TZ=${TZ:-Asia/Shanghai}
       - LC_ALL=${LC_ALL:-zh_CN.UTF-8}
       - NOVNC_PORT=6080
+      - NOVNC_TLS_SAN=${NOVNC_TLS_SAN:-}
       - DS_DATA_DIR=/config/douyin
       - DS_API_TOKEN=${DS_API_TOKEN:-}
       - DS_START_URL=${DS_START_URL:-about:blank}
+      # Route reads through Chrome's real page fetch (same TLS/HTTP2/cookies as writes).
+      - DS_READ_VIA_BROWSER=${DS_READ_VIA_BROWSER:-true}
+      # Keep webpack-injecting / XHR-hooking IM endpoints disabled unless explicitly opted in.
+      - DS_ALLOW_HIGH_RISK_IM=${DS_ALLOW_HIGH_RISK_IM:-false}
       # Pacing defaults (see internal/gate): writes >= 3 min apart + 0-10 min
-      # random jitter, <=4/hour and <=30/day; reads >= 1.2 s apart, <=40/min.
+      # random jitter, <=4/hour and <=30/day; reads serialized >= 1.2s + 0-400ms jitter, <=40/min.
       - DS_WRITE_MIN_INTERVAL=${DS_WRITE_MIN_INTERVAL:-3m}
       - DS_WRITE_JITTER=${DS_WRITE_JITTER:-10m}
       - DS_WRITE_PER_HOUR=${DS_WRITE_PER_HOUR:-4}
       - DS_WRITE_PER_DAY=${DS_WRITE_PER_DAY:-30}
       - DS_READ_MIN_INTERVAL=${DS_READ_MIN_INTERVAL:-1200ms}
+      - DS_READ_JITTER=${DS_READ_JITTER:-400ms}
       - DS_READ_PER_MINUTE=${DS_READ_PER_MINUTE:-40}
       - DS_BREAKER_COOLDOWN=${DS_BREAKER_COOLDOWN:-30m}

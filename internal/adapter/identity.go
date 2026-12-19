@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/zninggo/douyin-selkies/internal/atomicfile"
 	"github.com/zninggo/douyin-selkies/internal/dy"
 )
 
@@ -25,16 +26,9 @@ func loadIdentity(configDir string) (dy.DeviceIdentity, error) {
 }
 
 func saveIdentity(configDir string, id dy.DeviceIdentity) error {
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(id, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(configDir, identityFile+".tmp")
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(configDir, identityFile))
+	return atomicfile.Write(filepath.Join(configDir, identityFile), raw, 0o600)
 }

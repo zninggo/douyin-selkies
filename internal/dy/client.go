@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	mathrand "math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -51,6 +52,9 @@ type Client struct {
 	// pageGet, and reads Douyin holds back for verification go to the page:
 	// after the page passed it, or answered replies the client could not.
 	replyPageUntil atomic.Int64
+	// preferPageReads routes web API reads through Chrome's real page fetch
+	// whenever web != nil, eliminating Go net/http vs Chrome TLS/HTTP2 split.
+	preferPageReads atomic.Bool
 	// generalVerifyUntil holds a UnixNano deadline after /general/search/single/
 	// returned ErrVerify so SearchGeneralElseVideos goes straight to /search/item/
 	// instead of repeatedly poking the more strictly rate-limited general endpoint.
@@ -87,12 +91,18 @@ func (c *Client) KeepReplyPage() {
 	c.generalVerifyUntil.Store(0)
 }
 
-// onPage tells whether reads go through the page (KeepReplyPage). Out of
-// it, a read held back for verification is ErrVerify without asking the
-// page: its hidden view, 0x0, would bring up the captcha at that size,
-// which Douyin's captcha keeps and fails as [5014][502] (#34). The app's
-// verification asks it from a page laid out instead.
-func (c *Client) onPage() bool { return c.now().UnixNano() < c.replyPageUntil.Load() }
+// SetPreferPageReads configures whether web reads route through the real
+// browser page (when attached) instead of Go net/http, avoiding dual TLS/H2
+// fingerprints on the same logged-in session.
+func (c *Client) SetPreferPageReads(on bool) { c.preferPageReads.Store(on) }
+
+// PreferPageReads reports whether browser-backed reads are preferred.
+func (c *Client) PreferPageReads() bool { return c.preferPageReads.Load() }
+
+// onPage tells whether reads go through the page (PreferPageReads or KeepReplyPage).
+func (c *Client) onPage() bool {
+	return c.preferPageReads.Load() || c.now().UnixNano() < c.replyPageUntil.Load()
+}
 
 // ResetReplyPage lets the next Replies call try the direct Go client again.
 func (c *Client) ResetReplyPage() {
@@ -978,6 +988,9 @@ func (c *Client) registerAnonymous(parent context.Context, previous *login) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	applyBrowserHeaders(req.Header, http.MethodPost)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("Referer", "https://www.douyin.com/")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return
@@ -1657,10 +1670,16 @@ func (c *Client) getJSON(path, extra string, v interface{ code() int }) error {
 	return c.callJSON("GET", path, extra, "", v)
 }
 
-// getJSONOrPage is getJSON that asks the app's page (pageGet) when the client
-// is answered empty, or held back for Douyin's verification while reads go
-// through the page (onPage).
+// getJSONOrPage is getJSON that asks the app's page (pageGet) when browser-first
+// reads are enabled, or when the direct client is answered empty / held back.
 func (c *Client) getJSONOrPage(path, q string, v interface{ code() int }) error {
+	if c.web != nil && c.preferPageReads.Load() {
+		b, err := c.pageGet(path, q)
+		if err == nil && path == videoDetailPath && len(b) == 0 {
+			return ErrVerify
+		}
+		return decodeReply(path, b, err, v)
+	}
 	l := c.requestCookies()
 	b, err := c.callWithLogin(l, "GET", path, q, "")
 	_, forbidden := errors.AsType[*VideoForbiddenError](err)
@@ -1690,6 +1709,10 @@ func (c *Client) getJSONOrPage(path, q string, v interface{ code() int }) error 
 
 // callJSON calls an endpoint with a form body, if any, and decodes the reply into v.
 func (c *Client) callJSON(method, path, extra, body string, v interface{ code() int }) error {
+	if c.web != nil && c.preferPageReads.Load() && (method == http.MethodGet || method == http.MethodPost) {
+		b, err := c.pageCall(method, path, extra, body)
+		return decodeReply(path, b, err, v)
+	}
 	b, err := c.call(method, path, extra, body)
 	return decodeReply(path, b, err, v)
 }
@@ -1760,11 +1783,25 @@ func (c *Client) Feed() ([]Video, error) {
 // are dropped and can make up a whole page.
 type Pager[T any] func() ([]T, error)
 
+// paceBetweenRequests inserts a human-paced randomized delay (1200–1600ms)
+// between back-to-back upstream requests inside multi-request operations
+// (e.g. pagination, IM chat sync, batch user lookup) to avoid burst throttling.
+func paceBetweenRequests() {
+	time.Sleep(1200*time.Millisecond + time.Duration(mathrand.Int64N(401))*time.Millisecond)
+}
+
 // pager makes a Pager of fetch, which returns a page and whether more follow.
+// It caps consecutive empty filtered pages and paces between them so a stream
+// of filtered entries cannot spin into an unpaced burst.
 func pager[T any](fetch func() ([]T, bool, error)) Pager[T] {
+	const maxEmptyPages = 3
 	done := false
 	return func() ([]T, error) {
+		emptyPages := 0
 		for !done {
+			if emptyPages > 0 {
+				paceBetweenRequests()
+			}
 			page, more, err := fetch()
 			if err != nil {
 				return nil, err
@@ -1772,6 +1809,11 @@ func pager[T any](fetch func() ([]T, bool, error)) Pager[T] {
 			done = !more
 			if len(page) > 0 {
 				return page, nil
+			}
+			emptyPages++
+			if emptyPages >= maxEmptyPages {
+				done = true
+				break
 			}
 		}
 		return nil, nil
@@ -3344,7 +3386,7 @@ func (c *Client) Video(id string) (Video, error) {
 		status
 		Aweme *aweme `json:"aweme_detail"`
 	}
-	if err := c.getJSONOrPage(videoDetailPath, "aweme_id="+id, &r); err != nil {
+	if err := c.getJSONOrPage(videoDetailPath, url.Values{"aweme_id": {id}}.Encode(), &r); err != nil {
 		return Video{}, err
 	}
 	if r.Aweme == nil {

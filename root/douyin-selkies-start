@@ -44,10 +44,15 @@ if [[ ! -w /config || ! -w "$DS_DATA_DIR" ]]; then
     echo "douyin-selkies: $DS_DATA_DIR must be writable by the session user." >&2
     exit 1
 fi
+if [[ "$(stat -f -c '%T' /config 2>/dev/null || true)" == "tmpfs" ]]; then
+    echo "douyin-selkies: WARNING: /config is on tmpfs (RAM disk); rebooting will wipe Chrome profile, cookies, and device binding!" >&2
+fi
 
 # Clean stale locks left behind across container recreates.
+display_num="${DISPLAY#:}"
+display_num="${display_num%%.*}"
 mkdir -pm1777 /tmp/.X11-unix /tmp/.ICE-unix 2>/dev/null || true
-rm -f /tmp/.X20-lock /tmp/.X11-unix/X20 \
+rm -f "/tmp/.X${display_num}-lock" "/tmp/.X11-unix/X${display_num}" \
       /config/chrome-profile/SingletonLock \
       /config/chrome-profile/SingletonCookie \
       /config/chrome-profile/SingletonSocket
@@ -70,26 +75,69 @@ fi
 "$xvfb_bin" "${xvfb_args[@]}" >/tmp/xvfb.log 2>&1 &
 XVFB_PID=$!
 for _ in $(seq 1 50); do
-    [[ -S /tmp/.X11-unix/X20 ]] && break
+    [[ -S "/tmp/.X11-unix/X${display_num}" ]] && break
     sleep 0.1
 done
-xrandr --display "$DISPLAY" --fb 1920x1080 >/dev/null 2>&1 || true
+# Xvfb-glamor exposes a single 1280x1024 mode by default; add and switch to a
+# standard 1920x1080@60Hz mode so Chrome sees a realistic 16:9 desktop screen.
+if [[ $xvfb_bin == /usr/local/bin/Xvfb-glamor && -n $dri_node ]]; then
+    xrandr --display "$DISPLAY" --newmode "1920x1080_60" 173.00 1920 2048 2248 2576 1080 1083 1088 1120 -hsync +vsync >/dev/null 2>&1 || true
+    xrandr --display "$DISPLAY" --addmode screen "1920x1080_60" >/dev/null 2>&1 || true
+    xrandr --display "$DISPLAY" --output screen --mode "1920x1080_60" >/dev/null 2>&1 || true
+else
+    xrandr --display "$DISPLAY" --fb 1920x1080 >/dev/null 2>&1 || true
+fi
 openbox >/tmp/openbox.log 2>&1 &
 OPENBOX_PID=$!
 
-# 2) VNC + noVNC web gateway (only encodes frames while a client is connected).
+# 2) VNC + noVNC web gateway (dual HTTP + HTTPS on the same port via self-signed cert).
 vnc_args=(-display "$DISPLAY" -forever -shared -rfbport 5900 -localhost -noxdamage)
-if [[ -n "${PASSWORD:-}" ]]; then
-    mkdir -p /tmp/vnc
-    x11vnc -storepasswd "$PASSWORD" /tmp/vnc/passwd >/dev/null 2>&1
+vnc_pw="${PASSWORD:-}"
+if [[ -z "$vnc_pw" && "${ALLOW_NOPW:-false}" != "true" ]]; then
+    vnc_pw="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 8)"
+    echo "douyin-selkies: PASSWORD not set; generated one-time VNC password: ${vnc_pw}" >&2
+fi
+if [[ -n "$vnc_pw" ]]; then
+    (
+        umask 077
+        mkdir -p /tmp/vnc
+        printf '%s\n%s\ny\n' "$vnc_pw" "$vnc_pw" | x11vnc -storepasswd /tmp/vnc/passwd >/dev/null 2>&1 \
+            || x11vnc -storepasswd "$vnc_pw" /tmp/vnc/passwd >/dev/null 2>&1
+    )
     vnc_args+=(-rfbauth /tmp/vnc/passwd)
 else
-    echo "douyin-selkies: WARNING: PASSWORD not set; noVNC has no VNC password." >&2
+    echo "douyin-selkies: WARNING: ALLOW_NOPW=true; noVNC has no VNC password." >&2
     vnc_args+=(-nopw)
 fi
-x11vnc "${vnc_args[@]}" >/tmp/x11vnc.log 2>&1 &
+# Cap RLIMIT_NOFILE for x11vnc: Docker on modern kernels can pass 1e9+,
+# causing x11vnc to spin iterating over FDs and freeze before accepting port 5900.
+(ulimit -n 4096 2>/dev/null || true; exec x11vnc "${vnc_args[@]}") >/tmp/x11vnc.log 2>&1 &
 VNC_PID=$!
-websockify --web=/usr/share/novnc "0.0.0.0:${NOVNC_PORT}" 127.0.0.1:5900 >/tmp/novnc.log 2>&1 &
+
+# Generate a persistent self-signed certificate and enforce TLS (--ssl-only)
+# so noVNC never accepts plaintext HTTP/WS on NOVNC_PORT.
+ws_args=(--web=/usr/share/novnc)
+cert_file=/config/novnc-cert.pem
+key_file=/config/novnc-key.pem
+if command -v openssl >/dev/null 2>&1; then
+    if [[ ! -s $cert_file || ! -s $key_file ]]; then
+        san="DNS:localhost,IP:127.0.0.1"
+        if [[ -n "${NOVNC_TLS_SAN:-}" ]]; then
+            san="${san},${NOVNC_TLS_SAN}"
+        fi
+        (
+            umask 077
+            openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+                -keyout "$key_file" -out "$cert_file" \
+                -subj "/CN=douyin-selkies" \
+                -addext "subjectAltName=${san}" >/dev/null 2>&1
+        ) || true
+    fi
+    if [[ -s $cert_file && -s $key_file ]]; then
+        ws_args+=(--cert="$cert_file" --key="$key_file" --ssl-only)
+    fi
+fi
+websockify "${ws_args[@]}" "0.0.0.0:${NOVNC_PORT}" 127.0.0.1:5900 >/tmp/novnc.log 2>&1 &
 WS_PID=$!
 
 # 3) Real Google Chrome with GPU check.
@@ -99,7 +147,7 @@ else
     echo "[gpu] warn: no /dev/dri/renderD* found; Chrome will likely fall back to SwiftShader software rendering" >/tmp/chrome.log
 fi
 /usr/bin/google-chrome-stable \
-    --no-sandbox --no-first-run --disable-dev-shm-usage \
+    --no-sandbox --no-first-run \
     --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
     --user-data-dir=/config/chrome-profile \
     --window-size=1920,1080 --window-position=0,0 \
@@ -108,7 +156,7 @@ fi
 CHROME_PID=$!
 
 cleanup() {
-    kill "$CHROME_PID" "$WS_PID" "$VNC_PID" "$OPENBOX_PID" "$XVFB_PID" 2>/dev/null || true
+    kill "${API_PID:-}" "$CHROME_PID" "$WS_PID" "$VNC_PID" "$OPENBOX_PID" "$XVFB_PID" 2>/dev/null || true
     wait 2>/dev/null || true
 }
 trap cleanup TERM INT EXIT

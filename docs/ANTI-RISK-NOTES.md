@@ -14,8 +14,11 @@
 | **浏览器环境一致性** | Go 侧/脚本侧请求的 UA、`Sec-Ch-Ua*`、`Accept-Language`、屏幕参数、签名 `browserInfo` 与真实浏览器会话保持一致 | `MyDouyin` / 通用反爬实践 | ✅ 已做到（实测 `consistent: true, issues: null`） |
 | **硬件 GPU / WebGL** | 容器挂载 `/dev/dri` 并保证进程具备 `video`/`render` 组权限，避免退回 SwiftShader 软渲染特征 | 容器化浏览器通用实践 | ✅ 已做到（实测 `Mesa Intel UHD Graphics 620`） |
 | **指纹伪造风险** | 不建议用 JS Hook 强行篡改 `WebGL` / `Canvas` / `navigator` 返回值，容易被原型链/`toString` 检查识别 | 通用反作弊分析 | ✅ 仅做只读探针与告警，不做篡改 |
-| **IP 与频率** | 尽量使用干净住宅出口 IP（避免刚封过号的 IP）；严格串行 + 随机抖动 + 小时/日配额；遇验证/登出立即熔断 | `MediaCrawler` / `Douyin_TikTok_Download_API` | ✅ 已有 `internal/gate` 限流熔断（IP 需部署侧保证） |
-| **读请求 TLS / HTTP2 指纹** | Go `net/http` 或普通 Python HTTP 库的 TLS/HTTP2 指纹不同于 Chrome；最稳的是低频读请求也通过真实浏览器页面 `fetch` 发起 | 通用反爬实践 | ⏳ 待后续演进（目前读仍由 Go `net/http` 直发） |
+| **IP 与频率** | 尽量使用干净住宅出口 IP（避免刚封过号的 IP）；读写严格串行 + 随机抖动 + 小时/日配额；状态持久化不因重启清零；遇验证/403/429/登出立即熔断且不自动重试写 | `MediaCrawler` / `Douyin_TikTok_Download_API` | ✅ `internal/gate` 读写串行+抖动+落盘持久化+读异常联动熔断，写 `tries=1` 不重试 |
+| **读请求 TLS / HTTP2 指纹** | Go `net/http` 或普通 Python HTTP 库的 TLS/HTTP2 指纹不同于 Chrome；最稳的是低频读请求也通过真实浏览器页面 `fetch` 发起 | 通用反爬实践 | ✅ 已默认开启 `DS_READ_VIA_BROWSER=true`（Web/IM 读统一走 Chrome 页面 `fetch`） |
+| **高危原生 Hook / Webpack 注入接口** | 避免在页面 Hook `fetch`/`XMLHttpRequest.prototype` 或注入 `webpackChunk` | `MyDouyin` 实测教训 | ✅ `/v1/douyin/im/send` 与 `/v1/douyin/im/share` 默认禁用（需显式 `DS_ALLOW_HIGH_RISK_IM=true`） |
+| **页面交互真实性** | 避免 `document.dispatchEvent(new MouseEvent(...))`（`isTrusted: false`）与全局标志污染 | 反自动化实践 | ✅ 已改为 CDP `Input.dispatchMouseEvent`（`isTrusted: true`） |
+| **显示器分辨率与持久化盘** | 避免 Xvfb 默认古董 `1280x1024` 与挂载在 `tmpfs` 内存盘 | 容器化运维实践 | ✅ 启动脚本自动新增并切换 `1920x1080@60Hz`，且对 `/config` 落在 `tmpfs` 发出告警 |
 | **Cookie / 会话持久化** | 持久化完整 Chrome Profile，避免频繁重新扫码或跨容器重建丢失设备绑定与 `Singleton*` 锁死 | `MediaCrawler` / `MyDouyin` | ✅ 已持久化 `./config` 并自动清理 `Singleton*` |
 | **浏览器版本稳定性** | 固定基础镜像 digest 与 Chrome 版本，避免无意重建导致 UA / Client Hints / TLS 指纹大版本跳变 | 容器化运维实践 | ✅ 基础镜像已锁 digest；Chrome 支持 `--build-arg CHROME_DEB_URL=...` 固定 |
 

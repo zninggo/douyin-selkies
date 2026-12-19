@@ -2,10 +2,13 @@
 package adapter
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/zninggo/douyin-selkies/internal/browser"
@@ -17,6 +20,10 @@ type Adapter struct {
 	C         *dy.Client
 	Web       *browser.Web
 	configDir string
+
+	selfMu    sync.Mutex
+	selfCache dy.User
+	selfAt    time.Time
 }
 
 // New opens the client's config dir and attaches the browser page.
@@ -27,19 +34,38 @@ func New(configDir string, web *browser.Web) (*Adapter, error) {
 	}
 	if web != nil {
 		c.SetWeb(web)
+		c.SetPreferPageReads(true)
 		applyIdentity(c, configDir, web)
 	}
 	return &Adapter{C: c, Web: web, configDir: configDir}, nil
 }
 
+// SetPreferPageReads controls whether web/IM read requests go through the live
+// Chrome page (true, default) or fall back to Go net/http (false).
+func (a *Adapter) SetPreferPageReads(on bool) {
+	if a != nil && a.C != nil {
+		a.C.SetPreferPageReads(on)
+	}
+}
+
 // applyIdentity loads any persisted browser identity immediately so the API
-// starts without blocking on Chrome/bdms readiness. When Chrome stays idle on
-// about:blank and a measured page identity already exists on disk, we keep it
-// idle instead of waking Douyin just to re-read the same machine profile.
+// starts without blocking, then refreshes once from the live Chrome tab (which
+// works on about:blank without touching Douyin) so resolution/Chrome upgrades
+// are always reflected in browser-identity.json.
 func applyIdentity(c *dy.Client, configDir string, web *browser.Web) {
+	loaded := false
 	if id, err := loadIdentity(configDir); err == nil {
 		c.SetDeviceIdentity(id)
-		if id.Source == "page" {
+		loaded = true
+	}
+	// If no cached browser-identity.json exists yet, attempt one quick
+	// synchronous capture so early requests (e.g. IM protobuf headers) do not
+	// fall back to the default Windows UA while running inside Linux Chrome.
+	if !loaded {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ok := refreshIdentityCtx(ctx, c, configDir, web)
+		cancel()
+		if ok {
 			logIdentityReport(c.IdentityReport())
 			return
 		}
@@ -57,15 +83,44 @@ func applyIdentity(c *dy.Client, configDir string, web *browser.Web) {
 }
 
 func refreshIdentity(c *dy.Client, configDir string, web *browser.Web) bool {
+	ctx, cancel := contextWithTimeout()
+	defer cancel()
+	return refreshIdentityCtx(ctx, c, configDir, web)
+}
+
+func refreshIdentityCtx(ctx context.Context, c *dy.Client, configDir string, web *browser.Web) bool {
 	if web == nil {
 		return false
 	}
-	ctx, cancel := contextWithTimeout()
-	defer cancel()
 	id, err := web.Identity(ctx)
 	if err != nil {
 		log.Printf("[identity] warn: failed to read live browser identity: %v", err)
 		return false
+	}
+	// Preserve high-entropy Client Hints captured earlier on HTTPS (douyin.com)
+	// when refreshing on non-secure about:blank with the same Chrome UA.
+	if prev, err := loadIdentity(configDir); err == nil && prev.UA == id.UA {
+		if id.ChUa == "" {
+			id.ChUa = prev.ChUa
+		}
+		if id.ChUaFullVersion == "" {
+			id.ChUaFullVersion = prev.ChUaFullVersion
+		}
+		if id.ChUaMobile == "" {
+			id.ChUaMobile = prev.ChUaMobile
+		}
+		if id.ChUaPlatform == "" {
+			id.ChUaPlatform = prev.ChUaPlatform
+		}
+		if id.ChUaPlatformVersion == "" {
+			id.ChUaPlatformVersion = prev.ChUaPlatformVersion
+		}
+		if id.ChUaArch == "" {
+			id.ChUaArch = prev.ChUaArch
+		}
+		if id.ChUaBitness == "" {
+			id.ChUaBitness = prev.ChUaBitness
+		}
 	}
 	c.SetDeviceIdentity(id)
 	if err := saveIdentity(configDir, c.DeviceIdentity()); err != nil {
@@ -141,22 +196,51 @@ func (a *Adapter) WatchLater() ([]dy.Video, error) { return firstPage(a.C.WatchL
 
 func (a *Adapter) History() ([]dy.Video, error) { return firstPage(a.C.History()) }
 
+func paceAdapterStep() {
+	time.Sleep(1200*time.Millisecond + time.Duration(rand.Int64N(401))*time.Millisecond)
+}
+
+func (a *Adapter) cachedSelf() (dy.User, bool, error) {
+	a.selfMu.Lock()
+	if a.selfCache.ID != "" && time.Since(a.selfAt) < 2*time.Minute {
+		u := a.selfCache
+		a.selfMu.Unlock()
+		return u, true, nil
+	}
+	a.selfMu.Unlock()
+	u, err := a.C.Self()
+	if err != nil {
+		return dy.User{}, false, err
+	}
+	a.selfMu.Lock()
+	a.selfCache = u
+	a.selfAt = time.Now()
+	a.selfMu.Unlock()
+	return u, false, nil
+}
+
 func (a *Adapter) Liked(secUID string) ([]dy.Video, error) {
 	if secUID == "" {
-		me, err := a.C.Self()
+		me, cached, err := a.cachedSelf()
 		if err != nil {
 			return nil, err
 		}
 		secUID = me.ID
+		if !cached {
+			paceAdapterStep()
+		}
 	}
 	return firstPage(a.C.Liked(secUID))
 }
 
 func (a *Adapter) Posts(secUID string) ([]dy.Video, error) {
 	if secUID == "" {
-		me, err := a.C.Self()
+		me, cached, err := a.cachedSelf()
 		if err != nil {
 			return nil, err
+		}
+		if !cached {
+			paceAdapterStep()
 		}
 		return firstPage(a.C.MyPosts(me.ID))
 	}
@@ -193,6 +277,7 @@ func (a *Adapter) SendDirectMessage(chatID, text string) (dy.Message, error) {
 	}
 	for _, ch := range chats {
 		if ch.ID == chatID || fmt.Sprint(ch.ShortID) == chatID {
+			paceAdapterStep()
 			return a.C.SendDirectMessage(ch, text)
 		}
 	}
@@ -225,10 +310,12 @@ func (a *Adapter) ShareVideo(videoID, targetID string, dry bool) error {
 	if target == nil {
 		return fmt.Errorf("未找到分享目标 %q", targetID)
 	}
+	paceAdapterStep()
 	v, err := a.C.Video(videoID)
 	if err != nil {
 		return err
 	}
+	paceAdapterStep()
 	return a.C.ShareTo(v, *target, dry)
 }
 
@@ -269,6 +356,10 @@ func (a *Adapter) SyncFromPage() error {
 	if err := a.C.ReloadCookies(); err != nil {
 		return err
 	}
+	a.selfMu.Lock()
+	a.selfCache = dy.User{}
+	a.selfAt = time.Time{}
+	a.selfMu.Unlock()
 	refreshIdentity(a.C, a.configDir, a.Web)
 	logIdentityReport(a.C.IdentityReport())
 	return nil

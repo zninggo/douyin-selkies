@@ -18,10 +18,11 @@
 
 ## 熔断信号
 
-`Gate.DoWrite` 的 `fn` 返回错误且 `IsRiskSignal(err)` 为真时 `Trip`：
+`Gate.DoRead` 与 `Gate.DoWrite` 的 `fn` 返回错误且 `IsRiskSignal(err)` 为真时 `Trip`：
 
-- 错误文本包含：`验证`、`未登录`、`KICK`、`吊销`、`517`、`风控`、`limit`、`too many`、`安全`。
-- 熔断期间所有写返回 `ErrBreakerOpen`（HTTP 503）；读不受影响。
+- 命中条件：HTTP 401/403/412/429/444/517（带词边界，避免误伤长数字 ID）、业务风控码（`8`、`2149`、`2154`、`2483`、`7914`、`8610`）、以及验证/未登录/KICK/吊销/空响应/过于频繁/账号异常/仅自己可见/实名认证/结果未确认等信号。
+- 熔断期间**所有读和写**均返回 `ErrBreakerOpen`（HTTP 503），防止在风控期继续高频读取加重处置。
+- 写抖动抽签结果（`next_write_at`）与读写频次均落盘持久化到 `gate-state.json`，防止重启或短超时重试绕过随机间隔。
 - 冷却结束自动恢复；或人工 `POST /v1/gate/reset`。
 - 熔断只记录最近一次原因（`/health`、`/v1/gate/status` 可查）。
 

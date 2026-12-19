@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"strings"
 	"sync"
@@ -27,19 +28,10 @@ return "fallback";
 `
 
 const fullPageCheckJS = `
-if (!location.hostname.endsWith("douyin.com") || document.readyState !== "complete") return "wait";
+if (location.origin !== "https://www.douyin.com" || document.readyState !== "complete") return "wait";
 if (window.__mdSignPage) return "wait";
 return typeof window.bdms === "object" ? "ready" : "wait";
 `
-
-// pointerWarmJS gives a page that never saw a mousemove one move at its
-// middle, so the security SDK lets its requests through (MyDouyin #363).
-const pointerWarmJS = `if (!window.__mdPointerSeen) {
-  window.__mdPointerSeen = true;
-  document.dispatchEvent(new MouseEvent("mousemove", { clientX: Math.round(innerWidth / 2), clientY: Math.round(innerHeight / 2), bubbles: true }));
-  await new Promise(r => setTimeout(r, 300));
-}
-return "";`
 
 // Web implements dy.Web over a Chrome page driven by CDP: the page is the
 // real Douyin page (login, captcha and writes all happen there), which is
@@ -47,11 +39,13 @@ return "";`
 type Web struct {
 	Base string // DevTools HTTP endpoint, e.g. http://127.0.0.1:9222
 
-	mu      sync.Mutex
-	cdp     *cdp
-	at      string // URL path currently loaded
-	ready   bool
-	lastUse time.Time
+	opMu          sync.Mutex // serializes Eval/Load so navigation cannot race mid-flight fetch
+	mu            sync.Mutex
+	cdp           *cdp
+	at            string // URL path currently loaded
+	ready         bool
+	pointerWarmed bool
+	lastUse       time.Time
 }
 
 // NewWeb makes a Web for the DevTools endpoint at base.
@@ -67,6 +61,7 @@ func (w *Web) connect(ctx context.Context) (*cdp, error) {
 		case <-w.cdp.closed:
 			w.cdp = nil
 			w.ready = false
+			w.pointerWarmed = false
 		default:
 			return w.cdp, nil
 		}
@@ -93,6 +88,16 @@ func (w *Web) connect(ctx context.Context) (*cdp, error) {
 func existingOrNewTab(ctx context.Context, base string) (string, error) {
 	tabs, err := listTabs(ctx, base)
 	if err == nil {
+		// Pass 1: prefer an existing www.douyin.com tab over blank tabs.
+		for _, t := range tabs {
+			if t.Type != "" && t.Type != "page" {
+				continue
+			}
+			if t.WebSocketDebuggerURL != "" && strings.HasPrefix(t.URL, "https://www.douyin.com") {
+				return t.WebSocketDebuggerURL, nil
+			}
+		}
+		// Pass 2: any douyin.com or parked blank tab.
 		for _, t := range tabs {
 			if t.Type != "" && t.Type != "page" {
 				continue
@@ -114,19 +119,23 @@ func existingOrNewTab(ctx context.Context, base string) (string, error) {
 }
 
 // Eval implements dy.Web: runs js once the page's scripts are up and returns
-// the JSON of what it returned. If the tab is parked on about:blank to stay
-// idle, it navigates to douyin.com first.
+// the JSON of what it returned. If the tab is parked on about:blank or another
+// origin (e.g. live.douyin.com), it navigates to https://www.douyin.com/ first.
 func (w *Web) Eval(ctx context.Context, js string) ([]byte, error) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	c, err := w.connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if raw, err := c.evaluate(ctx, `return location.href`); err == nil {
-		cur := strings.Trim(string(raw), `"`)
-		if !strings.Contains(cur, "douyin.com") {
-			if err := w.Load(ctx, "https://www.douyin.com/", false); err != nil {
-				return nil, err
-			}
+	raw, err := c.evaluate(ctx, `return location.origin`)
+	if err != nil {
+		return nil, err
+	}
+	origin := strings.Trim(string(raw), `"`)
+	if origin != "https://www.douyin.com" {
+		if err := w.loadLocked(ctx, c, "https://www.douyin.com/"); err != nil {
+			return nil, err
 		}
 	}
 	if err := w.ensureReady(ctx, c); err != nil {
@@ -136,12 +145,18 @@ func (w *Web) Eval(ctx context.Context, js string) ([]byte, error) {
 }
 
 func (w *Web) ensureReady(ctx context.Context, c *cdp) error {
-	w.mu.Lock()
-	ready := w.ready
-	w.mu.Unlock()
-	if ready {
+	// Always verify live origin + bdms once so manual navigation in noVNC never
+	// leaves a stale ready flag.
+	if raw, err := c.evaluate(ctx, fullPageCheckJS); err == nil && strings.Trim(string(raw), `"`) == "ready" {
+		w.warmPointer(ctx, c)
+		w.mu.Lock()
+		w.ready = true
+		w.mu.Unlock()
 		return nil
 	}
+	w.mu.Lock()
+	w.ready = false
+	w.mu.Unlock()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
@@ -150,26 +165,61 @@ func (w *Web) ensureReady(ctx context.Context, c *cdp) error {
 		raw, err := c.evaluate(ctx, fullPageCheckJS)
 		if err == nil {
 			state := strings.Trim(string(raw), `"`)
-			switch state {
-			case "ready":
-				_, _ = c.evaluate(ctx, pointerWarmJS)
+			if state == "ready" {
+				w.warmPointer(ctx, c)
 				w.mu.Lock()
 				w.ready = true
 				w.mu.Unlock()
 				return nil
 			}
 		}
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
 	return errors.New("抖音页面未就绪（bdms 未出现）")
 }
 
 // Load implements dy.Web: navigates the page (if elsewhere) and waits for it.
 func (w *Web) Load(ctx context.Context, target string, layout bool) error {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	c, err := w.connect(ctx)
 	if err != nil {
 		return err
 	}
+	return w.loadLocked(ctx, c, target)
+}
+
+// ResetPage forces a fresh navigation to https://www.douyin.com/ so any
+// temporary prototype hooks (such as shareJS) are completely discarded.
+func (w *Web) ResetPage(ctx context.Context) error {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	c, err := w.connect(ctx)
+	if err != nil {
+		return err
+	}
+	var nav struct {
+		ErrorText string `json:"errorText"`
+	}
+	if err := c.call(ctx, "Page.navigate", map[string]any{"url": "https://www.douyin.com/"}, &nav); err != nil {
+		return err
+	}
+	if nav.ErrorText != "" {
+		return fmt.Errorf("reset navigate: %s", nav.ErrorText)
+	}
+	w.mu.Lock()
+	w.ready = false
+	w.pointerWarmed = false
+	w.at = "https://www.douyin.com/"
+	w.mu.Unlock()
+	return w.ensureReady(ctx, c)
+}
+
+func (w *Web) loadLocked(ctx context.Context, c *cdp, target string) error {
 	cur := ""
 	raw, err := c.evaluate(ctx, `return location.href`)
 	if err == nil {
@@ -195,13 +245,62 @@ func (w *Web) Load(ctx context.Context, target string, layout bool) error {
 	}
 	w.mu.Lock()
 	w.ready = false
+	w.pointerWarmed = false
 	w.at = target
 	w.mu.Unlock()
 	return w.ensureReady(ctx, c)
 }
 
+// warmPointer sends real browser-level mouseMoved events via CDP Input domain
+// (producing isTrusted===true events without polluting window.__md* globals),
+// clamped to the live viewport and respecting ctx cancellation.
+func (w *Web) warmPointer(ctx context.Context, c *cdp) {
+	w.mu.Lock()
+	if w.pointerWarmed {
+		w.mu.Unlock()
+		return
+	}
+	w.pointerWarmed = true
+	w.mu.Unlock()
+
+	vw, vh := 1280, 720
+	if raw, err := c.evaluate(ctx, `return { w: innerWidth || 1280, h: innerHeight || 720 }`); err == nil {
+		var sz struct {
+			W int `json:"w"`
+			H int `json:"h"`
+		}
+		if json.Unmarshal(raw, &sz) == nil && sz.W > 100 && sz.H > 100 {
+			vw, vh = sz.W, sz.H
+		}
+	}
+	x := float64(vw/5 + rand.IntN(max(1, vw*3/5)))
+	y := float64(vh/5 + rand.IntN(max(1, vh*3/5)))
+	steps := 3 + rand.IntN(4)
+	for i := 0; i < steps; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		dx := float64(rand.IntN(81) - 40)
+		dy := float64(rand.IntN(61) - 30)
+		x = min(max(x+dx, 20), float64(vw-20))
+		y = min(max(y+dy, 20), float64(vh-20))
+		_ = c.call(ctx, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseMoved",
+			"x":    x,
+			"y":    y,
+		}, nil)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(70+rand.IntN(160)) * time.Millisecond):
+		}
+	}
+}
+
 // Cookies implements dy.Web: the page's douyin.com cookies.
 func (w *Web) Cookies() ([]dy.Cookie, error) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, err := w.connect(ctx)
@@ -243,6 +342,8 @@ func (w *Web) Cookies() ([]dy.Cookie, error) {
 // about:blank too, so startup can capture hardware/GPU traits without loading
 // douyin.com until actually needed.
 func (w *Web) Identity(ctx context.Context) (dy.DeviceIdentity, error) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	c, err := w.connect(ctx)
 	if err != nil {
 		return dy.DeviceIdentity{}, err
@@ -410,6 +511,7 @@ func (w *Web) Close() {
 	c := w.cdp
 	w.cdp = nil
 	w.ready = false
+	w.pointerWarmed = false
 	w.mu.Unlock()
 	if c != nil {
 		c.close()
