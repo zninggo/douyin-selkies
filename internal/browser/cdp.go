@@ -127,7 +127,7 @@ func (c *cdp) call(ctx context.Context, method string, params any, out any) erro
 
 // evaluate runs an async expression in the page and decodes the JSON it returns.
 func (c *cdp) evaluate(ctx context.Context, js string) ([]byte, error) {
-	expr := "JSON.stringify(await (async () => {\n" + js + "\n})())"
+	expr := "(async () => JSON.stringify(await (async () => {\n" + js + "\n})()))()"
 	var res struct {
 		Result struct {
 			Type  string          `json:"type"`
