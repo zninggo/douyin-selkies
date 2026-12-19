@@ -55,6 +55,53 @@ func (f *fakeBackend) IdentityReport() dy.IdentityReport {
 		Issues:           []dy.IdentityIssue{{Severity: "warn", Field: "webgl_renderer", Message: "software renderer"}},
 	}
 }
+func (f *fakeBackend) Collected() ([]dy.Video, error) {
+	return []dy.Video{{ID: "col1", Desc: "collected"}}, nil
+}
+func (f *fakeBackend) CollectFolders() ([]dy.CollectFolder, error) {
+	return []dy.CollectFolder{{ID: "f1", Name: "default"}}, nil
+}
+func (f *fakeBackend) CreateCollectFolder(name string, public bool) (dy.CollectFolder, error) {
+	f.writes++
+	return dy.CollectFolder{ID: "f2", Name: name}, nil
+}
+func (f *fakeBackend) PutInCollectFolder(videoID, folderID, folderName string, selected []string) error {
+	f.writes++
+	return nil
+}
+func (f *fakeBackend) CollectedMixes() ([]dy.CollectedMix, error) {
+	return []dy.CollectedMix{{Mix: dy.Mix{ID: "m1", Name: "playlist"}}}, nil
+}
+func (f *fakeBackend) MixVideos(mixID string) ([]dy.Video, error) {
+	return []dy.Video{{ID: "mv1", Desc: mixID}}, nil
+}
+func (f *fakeBackend) WatchLater() ([]dy.Video, error)      { return []dy.Video{{ID: "wl1"}}, nil }
+func (f *fakeBackend) History() ([]dy.Video, error)         { return []dy.Video{{ID: "h1"}}, nil }
+func (f *fakeBackend) Liked(sec string) ([]dy.Video, error) { return []dy.Video{{ID: "l1"}}, nil }
+func (f *fakeBackend) Posts(sec string) ([]dy.Video, error) { return []dy.Video{{ID: "p1"}}, nil }
+func (f *fakeBackend) FollowFeed() ([]dy.Video, error)      { return []dy.Video{{ID: "ff1"}}, nil }
+func (f *fakeBackend) FriendFeed() ([]dy.Video, error)      { return []dy.Video{{ID: "fr1"}}, nil }
+func (f *fakeBackend) Notices() ([]dy.Notice, error)        { return []dy.Notice{{ID: "n1"}}, nil }
+func (f *fakeBackend) Unread() (int, error)                 { return 3, nil }
+func (f *fakeBackend) MarkNotInterested(id string) error    { f.writes++; return nil }
+func (f *fakeBackend) SetRecommended(id string, on bool) error {
+	f.writes++
+	return nil
+}
+func (f *fakeBackend) Chats() ([]dy.Chat, error) {
+	return []dy.Chat{{ID: "c1", ShortID: 123}}, nil
+}
+func (f *fakeBackend) SendDirectMessage(chatID, text string) (dy.Message, error) {
+	f.writes++
+	return dy.Message{Mine: true, Text: text}, nil
+}
+func (f *fakeBackend) ShareFriends() ([]dy.Sharee, error) {
+	return []dy.Sharee{{ID: "u1", Name: "alice"}}, nil
+}
+func (f *fakeBackend) ShareVideo(videoID, targetID string, dry bool) error {
+	f.writes++
+	return nil
+}
 
 type riskErr struct{}
 
@@ -159,5 +206,62 @@ func TestIdentityAndSessionSync(t *testing.T) {
 	}
 	if syncOut["ok"] != true || syncOut["software_renderer"] != true {
 		t.Fatalf("unexpected sync payload: %+v", syncOut)
+	}
+}
+
+func TestPersonalListsAndIM(t *testing.T) {
+	fb := &fakeBackend{}
+	lim := gate.DefaultLimits()
+	lim.WriteMinInterval = time.Millisecond
+	lim.WriteJitter = 0
+	lim.WritePerHour = 20
+	lim.ReadMinInterval = 0
+	lim.ReadPerMinute = 100
+	s := &Server{Backend: fb, Gate: gate.New(lim), Token: "secret"}
+
+	for _, path := range []string{
+		"/v1/douyin/collected",
+		"/v1/douyin/collect-folders",
+		"/v1/douyin/mixes",
+		"/v1/douyin/mix/videos?mix_id=m1",
+		"/v1/douyin/watch-later",
+		"/v1/douyin/history",
+		"/v1/douyin/liked",
+		"/v1/douyin/posts",
+		"/v1/douyin/follow-feed",
+		"/v1/douyin/friend-feed",
+		"/v1/douyin/notices",
+		"/v1/douyin/unread",
+		"/v1/douyin/im/chats",
+		"/v1/douyin/im/share-friends",
+	} {
+		rec := do(t, s, "GET", path, "", "secret")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: want 200, got %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	if rec := do(t, s, "GET", "/v1/douyin/mix/videos", "", "secret"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("mix videos missing mix_id: want 400, got %d", rec.Code)
+	}
+
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/v1/douyin/collect-folders", `{"name":"saved","public":false}`},
+		{"/v1/douyin/collect-folders/move", `{"video_id":"v1","folder_id":"f1","folder_name":"saved","selected":["f1"]}`},
+		{"/v1/douyin/not-interested", `{"id":"v1"}`},
+		{"/v1/douyin/recommend", `{"id":"v1","on":true}`},
+		{"/v1/douyin/im/send", `{"chat_id":"c1","text":"hi"}`},
+		{"/v1/douyin/im/share", `{"video_id":"v1","target_id":"u1","dry":true}`},
+	} {
+		rec := do(t, s, "POST", tc.path, tc.body, "secret")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s: want 200, got %d %s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if fb.writes != 6 {
+		t.Fatalf("expected 6 writes, got %d", fb.writes)
 	}
 }

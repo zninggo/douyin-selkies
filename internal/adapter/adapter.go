@@ -3,6 +3,7 @@ package adapter
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
@@ -87,15 +88,143 @@ func (a *Adapter) Self() (dy.User, error) { return a.C.Self() }
 // Comments fetches the first page only: callers want a snapshot, not an
 // unbounded crawl, and every extra page costs another request against the gate.
 func (a *Adapter) Comments(videoID string) ([]dy.Comment, error) {
-	page := a.C.Comments(videoID)
-	cs, err := page()
+	return firstPage(a.C.Comments(videoID))
+}
+
+func firstPage[T any](p dy.Pager[T]) ([]T, error) {
+	items, err := p()
 	if err != nil {
 		return nil, err
 	}
-	if cs == nil {
-		return []dy.Comment{}, nil
+	if items == nil {
+		return []T{}, nil
 	}
-	return cs, nil
+	return items, nil
+}
+
+func (a *Adapter) Collected() ([]dy.Video, error) { return firstPage(a.C.Collected()) }
+
+func (a *Adapter) CollectFolders() ([]dy.CollectFolder, error) {
+	folders, err := a.C.CollectFolders()
+	if err != nil {
+		return nil, err
+	}
+	if folders == nil {
+		return []dy.CollectFolder{}, nil
+	}
+	return folders, nil
+}
+
+func (a *Adapter) CreateCollectFolder(name string, public bool) (dy.CollectFolder, error) {
+	return a.C.CreateCollectFolder(name, public)
+}
+
+func (a *Adapter) PutInCollectFolder(videoID, folderID, folderName string, selected []string) error {
+	folder := dy.CollectFolder{ID: folderID, Name: folderName}
+	return a.C.PutInCollectFolder(videoID, folder, selected)
+}
+
+func (a *Adapter) CollectedMixes() ([]dy.CollectedMix, error) {
+	return firstPage(a.C.CollectedMixes())
+}
+
+func (a *Adapter) MixVideos(mixID string) ([]dy.Video, error) {
+	return firstPage(a.C.MixVideos(mixID))
+}
+
+func (a *Adapter) WatchLater() ([]dy.Video, error) { return firstPage(a.C.WatchLater()) }
+
+func (a *Adapter) History() ([]dy.Video, error) { return firstPage(a.C.History()) }
+
+func (a *Adapter) Liked(secUID string) ([]dy.Video, error) {
+	if secUID == "" {
+		me, err := a.C.Self()
+		if err != nil {
+			return nil, err
+		}
+		secUID = me.ID
+	}
+	return firstPage(a.C.Liked(secUID))
+}
+
+func (a *Adapter) Posts(secUID string) ([]dy.Video, error) {
+	if secUID == "" {
+		me, err := a.C.Self()
+		if err != nil {
+			return nil, err
+		}
+		return firstPage(a.C.MyPosts(me.ID))
+	}
+	return firstPage(a.C.Posts(secUID))
+}
+
+func (a *Adapter) FollowFeed() ([]dy.Video, error) { return firstPage(a.C.FollowFeed()) }
+
+func (a *Adapter) FriendFeed() ([]dy.Video, error) { return firstPage(a.C.FriendFeed()) }
+
+func (a *Adapter) Notices() ([]dy.Notice, error) { return firstPage(a.C.Notices()) }
+
+func (a *Adapter) Unread() (int, error) { return a.C.Unread() }
+
+func (a *Adapter) MarkNotInterested(id string) error { return a.C.MarkNotInterested(id) }
+
+func (a *Adapter) SetRecommended(id string, on bool) error { return a.C.SetRecommended(id, on) }
+
+func (a *Adapter) Chats() ([]dy.Chat, error) {
+	chats, err := a.C.Chats()
+	if err != nil {
+		return nil, err
+	}
+	if chats == nil {
+		return []dy.Chat{}, nil
+	}
+	return chats, nil
+}
+
+func (a *Adapter) SendDirectMessage(chatID, text string) (dy.Message, error) {
+	chats, err := a.C.Chats()
+	if err != nil {
+		return dy.Message{}, err
+	}
+	for _, ch := range chats {
+		if ch.ID == chatID || fmt.Sprint(ch.ShortID) == chatID {
+			return a.C.SendDirectMessage(ch, text)
+		}
+	}
+	return dy.Message{}, fmt.Errorf("未找到会话 %q", chatID)
+}
+
+func (a *Adapter) ShareFriends() ([]dy.Sharee, error) {
+	friends, err := a.C.ShareFriends()
+	if err != nil {
+		return nil, err
+	}
+	if friends == nil {
+		return []dy.Sharee{}, nil
+	}
+	return friends, nil
+}
+
+func (a *Adapter) ShareVideo(videoID, targetID string, dry bool) error {
+	friends, err := a.C.ShareFriends()
+	if err != nil {
+		return err
+	}
+	var target *dy.Sharee
+	for i := range friends {
+		if friends[i].ID == targetID || friends[i].UID == targetID {
+			target = &friends[i]
+			break
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("未找到分享目标 %q", targetID)
+	}
+	v, err := a.C.Video(videoID)
+	if err != nil {
+		return err
+	}
+	return a.C.ShareTo(v, *target, dry)
 }
 
 func (a *Adapter) SetLiked(id string, on bool) error { return a.C.SetLiked(id, on) }

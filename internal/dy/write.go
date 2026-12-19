@@ -2,12 +2,14 @@ package dy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -303,6 +305,9 @@ func (c *Client) sendResult(endpoint, query, body, typ string, tries int, intera
 		return nil, err
 	}
 	base := "aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0"
+	if endpoint == collectStickerEndpoint {
+		base = "aid=1128&channel=channel_pc_web&pc_client_type=1&version_code=290100&version_name=29.1.0"
+	}
 	if !params.Has("device_platform") {
 		base = "device_platform=webapp&" + base
 	}
@@ -623,4 +628,454 @@ type Sharee struct {
 	Name, Avatar string // Name is the user's remark for the account, else its nickname
 	Nickname     string // the account's own name, which @mentions use; empty for groups
 	Group        bool
+}
+
+// ShareFriends lists the accounts and group chats the web page's share panel
+// offers, in its order, for the panel shares to no one it does not list
+// (#53). The page asks im/spotlight/relation as below and lists, leaving out
+// whom remove_share_panel_info names, those shared to lately, then
+// sorted_info's, then the followings, mutual ones first (its ShareContent
+// chunk, 2026-12-04). Without source=coldup and the time now the recent ones
+// never came, and the list was only whom the user follows (#134).
+func (c *Client) ShareFriends() ([]Sharee, error) {
+	type entry struct {
+		SecUID  string `json:"sec_uid"`
+		ConvID  string `json:"conv_id"`
+		ShortID string `json:"conv_short_id_str"`
+	}
+	var r struct {
+		status
+		Recent     []entry  `json:"mix_recent_share_users"`
+		Sorted     []entry  `json:"sorted_info"`
+		Removed    []entry  `json:"remove_share_panel_info"`
+		Followings []imUser `json:"followings"`
+	}
+	q := fmt.Sprintf("count=50&source=coldup&max_time=%d&min_time=0&need_remove_share_panel=true&need_sorted_info=true&with_fstatus=1", time.Now().UnixMilli())
+	if err := c.getJSON("/aweme/v1/web/im/spotlight/relation/", q, &r); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, e := range r.Removed {
+		seen[cmp.Or(e.ConvID, e.SecUID)] = true
+	}
+	var chatted []entry
+	var userIDs, groupIDs []string
+	take := func(key string, e entry) {
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		chatted = append(chatted, e)
+		if e.SecUID != "" {
+			userIDs = append(userIDs, e.SecUID)
+		} else {
+			groupIDs = append(groupIDs, e.ShortID)
+		}
+	}
+	for _, e := range r.Recent {
+		take(cmp.Or(e.SecUID, e.ConvID), entry{SecUID: e.SecUID, ShortID: e.ConvID})
+	}
+	for _, e := range r.Sorted {
+		short := cmp.Or(e.ShortID, e.ConvID)
+		take(cmp.Or(e.SecUID, short), entry{SecUID: e.SecUID, ShortID: short})
+	}
+	followingUID := make(map[string]string, len(r.Followings))
+	var byStatus [3][]Sharee
+	for _, u := range r.Followings {
+		if u.SecUID != "" && u.UID != "" {
+			followingUID[u.SecUID] = string(u.UID)
+		}
+		if u.SecUID == "" || seen[u.SecUID] || u.Blocked || u.FollowStatus < 0 || u.FollowStatus > 2 {
+			continue
+		}
+		seen[u.SecUID] = true
+		byStatus[u.FollowStatus] = append(byStatus[u.FollowStatus], u.sharee())
+	}
+	users, err := c.imUsers(userIDs)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := c.imGroups(groupIDs)
+	if err != nil {
+		return nil, err
+	}
+	var out []Sharee
+	for _, e := range chatted {
+		if u, ok := users[e.SecUID]; ok && !u.Blocked {
+			sh := u.sharee()
+			if sh.UID == "" {
+				sh.UID = followingUID[e.SecUID]
+			}
+			out = append(out, sh)
+		} else if g, ok := groups[e.ShortID]; ok && e.SecUID == "" {
+			out = append(out, g)
+		}
+	}
+	return slices.Concat(out, byStatus[2], byStatus[1], byStatus[0]), nil
+}
+
+// PrepareShare loads v's page, where ShareTo shares it from, as its share
+// panel opens: by the time a friend is picked the page is there, as on the
+// web, rather than loaded then (#134).
+func (c *Client) PrepareShare(v Video) error {
+	writeGate.lock(true)
+	defer writeGate.unlock()
+	if c.web == nil {
+		return errNoWeb
+	}
+	pageURL := v.PageURL()
+	if pageURL == "" {
+		return errors.New("直播间信息还没准备好")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return c.web.Load(ctx, pageURL, false)
+}
+
+// ErrShareUnconfirmed is a share whose friend's 分享 may have been pressed in
+// the page without Douyin's receipt coming back in time: it may have gone,
+// so it is no failure to send again (#993).
+var ErrShareUnconfirmed = errors.New("分享结果没确认，可能已经发出，请先到私信里看看再决定是否重发")
+
+// A share loads the video's page, then its script looks for the friend's row
+// until shareReceiptWait before its deadline, and presses 分享 only with that
+// long left to read Douyin's receipt. The script reads the wall clock: a page
+// WebView2 does not show runs its timers late, which stretched waits counted
+// in 50 ms steps past the Go deadline, and one deadline shared with the load
+// then cut the script after its click, reporting a delivered share as failed
+// (#993).
+const (
+	shareLoadTimeout   = 40 * time.Second
+	shareScriptTimeout = 45 * time.Second
+	shareReceiptWait   = 20 * time.Second
+	shareEvalMargin    = 3 * time.Second // for the script's own answer to come back
+)
+
+// ShareTo sends the video or live room to one of ShareFriends in a direct
+// message, as the web page's share panel does. With dry it goes as far as
+// the message leaving and stops it there, which tests the way without
+// sending anything. A 图文 post shares from /note/, a live room from
+// live.douyin.com/{webRID}.
+func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
+	writeGate.lock(true)
+	defer writeGate.unlock()
+	if c.web == nil {
+		return errNoWeb
+	}
+	pageURL := v.PageURL()
+	if pageURL == "" {
+		return errors.New("直播间信息还没准备好")
+	}
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), shareLoadTimeout)
+	err := c.web.Load(loadCtx, pageURL, true)
+	cancelLoad()
+	if err != nil {
+		return err
+	}
+	defer c.web.Load(context.Background(), "", false) // hidden again, where it is
+	var groupID string
+	if to.Group {
+		groupID = to.ID
+	}
+	deadline := time.Now().Add(shareScriptTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(shareEvalMargin))
+	defer cancel()
+	args, _ := json.Marshal([]any{to.Name, to.Avatar, dry, v.Live != nil, groupID})
+	clock := fmt.Sprintf("const deadline = %d, receiptWait = %d;\n", deadline.UnixMilli(), shareReceiptWait.Milliseconds())
+	b, err := c.web.Eval(ctx, "const [name, avatar, dry, live, groupID] = "+string(args)+";\n"+clock+shareJS)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) && !dry:
+		return ErrShareUnconfirmed // the script ran out of time, maybe past its click
+	case err != nil:
+		return err
+	}
+	var r struct {
+		Dry     bool
+		Clicked bool
+		Reply   string
+		Receipt *imSendReply
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return err
+	}
+	switch {
+	case r.Receipt != nil && dry:
+		return errors.New("演练没拦住发送")
+	case r.Receipt != nil:
+		if err := r.Receipt.outcome(); err != nil {
+			return err
+		}
+	case r.Clicked && !dry:
+		return ErrShareUnconfirmed
+	case !dry || !r.Dry:
+		return fmt.Errorf("没分享出去：%.200s", r.Reply)
+	}
+	c.syncCookies()
+	return nil
+}
+
+// shareJS, in the video's page, opens its share panel as hovering the share
+// button does, finds the friend's row, scrolling the list on for rows it has
+// not drawn yet, clicks its 分享 and reads what the message's sending (imapi
+// /v1/message/send) answered for the same decoder as chat replies.
+// Names compare NFKC-folded, without spaces or zero-width marks: the page
+// shows "斑斓Lab｜AIGC" for the API's "斑斓Lab | AIGC". A name whose emoji
+// the page draws as pictures matches on its text, below an exact one. A row
+// whose name the page keeps from before a rename ("李守洲（11.27广州线下" for
+// "李守洲（1.15杭州线下") is found by its avatar's file instead. A long list
+// scrolled for all its time and never searched (#1061), so the name is
+// searched once the first screens miss; the search has missed even the first
+// listed (#53), so scrolling the whole list is the fallback.
+// A group's row keeps its name in an element of its own beside its member
+// count or tag, so every element of a row is compared, not only its children
+// (#850). A miss says how many shareable rows the panel showed, whether the
+// search ran, and whether the name was there without a 分享 button.
+const shareJS = `
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const receipt = (http, buffer) => {
+  let binary = "";
+  for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
+  return {receipt: {http, body: btoa(binary)}};
+};
+const norm = (s) => String(s).normalize("NFKC").replace(/[\s\u200b-\u200d\u2060\ufe0e\ufe0f]+/g, "");
+const bare = (s) => s.replace(/\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}]/gu, "");
+const leaves = (root, text) => [...root.querySelectorAll("*")].filter(e => e.children.length === 0 && norm(e.textContent) === norm(text) && e.getBoundingClientRect().width > 0);
+const panelOf = () => { let p = leaves(document, "分享给朋友")[0]; while (p && !p.querySelector("input")) p = p.parentElement; return p; };
+const avatarFile = (src) => {
+  if (!groupID) return (String(src).match(/aweme-avatar\/([^~.\/?]+)/) || [])[1];
+  // Group icons use other CDN paths. Keep the bucket and object key.
+  const path = String(src).replace(/^(https?:)?\/\/[^/]+\//, '').split(/[~?#]/)[0];
+  return path.includes('/') && !/default|placeholder/i.test(path) ? path : '';
+};
+const file = avatarFile(avatar), target = norm(name), looseTarget = bare(target) !== target ? bare(target) : "";
+const named = (s, t) => s === t || groupID && s.replace(/(?:[（(]\d+人?[）)]|\d+人)$/, '') === t;
+const sameName = (s) => named(s, target);
+const nearName = (s) => !!looseTarget && named(bare(s), looseTarget);
+// A nested element is a label of its own when no sibling with text shares its
+// line: a search highlight's pieces do, a group's name above its count does not.
+const ownLine = (e) => {
+  const r = e.getBoundingClientRect(), top = r.top || 0;
+  return [...e.parentElement.children].every(s => s === e || !norm(s.textContent) || Math.abs((s.getBoundingClientRect().top || 0) - top) >= r.height / 2);
+};
+const isName = (e) => sameName(norm(e.textContent)) && ownLine(e) && ![...e.children].some(k => sameName(norm(k.textContent)));
+let rowsSeen = 0, namesSeen = 0;
+const rowButton = () => {
+  const panel = panelOf();
+  if (!panel) return "no panel";
+  const matches = new Map();
+  const buttons = [...leaves(panel, "分享"), ...leaves(panel, "发送")];
+  rowsSeen = Math.max(rowsSeen, buttons.length);
+  namesSeen = Math.max(namesSeen, [...panel.querySelectorAll("*")].filter(isName).length);
+  for (const btn of buttons) {
+    // The ID may be on the outer list item, above the name and button.
+    const item = groupID && btn.closest('[data-conversation-short-id]');
+    const id = item && panel.contains(item) && item.getAttribute('data-conversation-short-id');
+    if (id && id !== groupID) continue;
+    for (let row = btn.parentElement; row && row !== panel; row = row.parentElement) {
+      if (buttons.some(other => other !== btn && row.contains(other))) break;
+      // Search highlights split a name into spans. Compare the complete label,
+      // plus any visible descendant with a title or a line of its own.
+      const labels = [...row.children].filter(e => !e.contains(btn) && e.getBoundingClientRect().width > 0);
+      const nested = [...row.querySelectorAll("*")].filter(e => !e.contains(btn) && !btn.contains(e) && e.getBoundingClientRect().width > 0 && (e.getAttribute('title') || ownLine(e)));
+      const texts = [...labels, ...nested].map(e => norm(e.getAttribute('title') || e.textContent));
+      const exact = texts.some(sameName), near = !exact && texts.some(nearName);
+      const pic = file && [...row.querySelectorAll("img")].some(img => avatarFile(img.currentSrc || img.src) === file);
+      const truncated = texts.some(s => {
+        const prefix = s.replace(/(?:…|\.\.\.)+$/, '');
+        return prefix && prefix !== s && target.startsWith(prefix);
+      });
+      if (id || exact || near || pic && (!groupID || truncated)) {
+        matches.set(btn, id ? 5 : exact && pic ? 4 : exact ? 3 : near ? 2 : 1);
+        break;
+      }
+    }
+  }
+  if (!matches.size) return "not listed";
+  const best = Math.max(...matches.values());
+  const winners = [...matches.keys()].filter(btn => matches.get(btn) === best);
+  return winners.length === 1 ? winners[0] : "ambiguous";
+};
+const filterPanel = (value) => {
+  const input = panelOf()?.querySelector("input");
+  if (!input || !['text','search'].includes(input.type) || input.disabled || input.readOnly) return false;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new Event('input', {bubbles:true}));
+  return true;
+};
+const scrollOn = () => {
+  const panel = panelOf();
+  const list = panel && [...panel.querySelectorAll("*")].find(e => e.scrollHeight > e.clientHeight + 10 && /auto|scroll/.test(getComputedStyle(e).overflowY));
+  if (!list) return false;
+  const top = list.scrollTop;
+  list.scrollTop += list.clientHeight;
+  return list.scrollTop !== top;
+};
+// The message leaves by fetch or XMLHttpRequest, which the page's own
+// scripts wrapped as it loaded: these wrap theirs, to see it, or stop it.
+const isSend = (u) => /imapi\.douyin\.com\/v1\/message\/send/.test(String(u));
+window.__mdShare = undefined;
+window.__mdDry = dry;
+if (!window.__mdHooked) {
+  window.__mdHooked = true;
+  const of = window.fetch;
+  window.fetch = function (input, init) {
+    if (!isSend(typeof input === "string" ? input : input && input.url)) return of.apply(this, arguments);
+    if (window.__mdDry) { window.__mdShare = { ok: true, dry: true, reply: "演练：发送已拦下" }; return Promise.reject(new TypeError("blocked")); }
+    return of.apply(this, arguments).then(r => { r.clone().arrayBuffer().then(b => { window.__mdShare = receipt(r.status, b); }); return r; });
+  };
+  const open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m, u) { this.__mdSend = isSend(u); return open.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function () {
+    if (!this.__mdSend) return send.apply(this, arguments);
+    if (window.__mdDry) { window.__mdShare = { ok: true, dry: true, reply: "演练：发送已拦下" }; return; }
+    this.addEventListener("loadend", () => {
+      const r = this.response;
+      window.__mdShare = receipt(this.status, r instanceof ArrayBuffer ? r : new TextEncoder().encode(typeof r === "string" ? r : ""));
+    });
+    return send.apply(this, arguments);
+  };
+}
+// Looked for at once and then every 100 ms: the page is often up already (#134).
+// On live.douyin.com, the share popover opens by hovering the circular icon in
+// RoomInfoBar's .__leftContainer beside [data-e2e="rooom-info-bar-anchor"] (#497).
+const findShareIcon = () => {
+  if (!live) return document.querySelector('[data-e2e="video-share-icon-container"]');
+  const explicit = document.querySelector('[data-e2e="video-share-icon-container"], [data-e2e="live-room-share"], [data-e2e="room-share"]');
+  if (explicit) return explicit;
+  const anchor = document.querySelector('[data-e2e="rooom-info-bar-anchor"]');
+  const bar = document.querySelector(".__leftContainer") || (anchor && anchor.parentElement && anchor.parentElement.parentElement);
+  if (bar) {
+    const spans = [...bar.children].filter(e => e.tagName === "SPAN" && e.querySelector("svg"));
+    const last = spans[spans.length - 1];
+    if (last) return last.querySelector("svg") || last;
+  }
+  return document.querySelector('[data-e2e*="share"]');
+};
+// Looking stops receiptWait before the deadline, by the clock: timers run
+// late in a page not shown, and a share pressed then had no time left (#993).
+const lookBy = deadline - receiptWait;
+let icon = findShareIcon();
+for (let i = 0; i < 200 && !icon && Date.now() < lookBy; i++) { await sleep(100); icon = findShareIcon(); }
+if (!icon) return { reply: live ? "直播间页没载入分享按钮" : "视频页没载入分享按钮" };
+document.querySelectorAll("video").forEach(v => { v.muted = true; v.pause(); });
+const hover = (e) => { for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) e.dispatchEvent(new MouseEvent(t, { bubbles: t !== "mouseenter" && t !== "pointerenter", cancelable: true, view: window })); };
+const trigger = (e) => {
+  hover(e);
+  if (live && e.parentElement && e.parentElement.tagName === "SPAN") hover(e.parentElement);
+};
+trigger(icon);
+// Douyin's panel comes 0.35–0.5 s after the hover, often only after a second
+// one; a row past the first screen after a scroll. Hovering again every
+// 200 ms, scrolling every 150 ms and looking every 50 ms found the 1st and
+// the 13th of 13 in 334–445 ms, where every 500 ms took 420–537 ms (#282,
+// 2026-12-07, logged in, a tab one sees).
+// The name is searched once two screens, searchAfter ms or the list's end
+// went by without it, and by searchWait before lookBy at the latest; each
+// query has searchWait ms to show its rows. Then a second query, the name's
+// first word, for a name the page writes otherwise; then the whole list again.
+const searchAfter = 1500, searchWait = 2500;
+const queries = [...new Set([String(name).trim(), norm(String(name).split(/[\s|｜()（）\[\]【】《》<>"'“”‘’·•,，、:：;；!！?？\p{Extended_Pictographic}]+/u).find(s => norm(s).length >= 2) || "")])].filter(Boolean);
+let btn = "", seen = false, clicked = false, searched = false, noSearch = false, filtering = false, hovered = 0, scrolled = 0, screens = 0, stuckAt = 0, listedAt = -1, searchedAt = 0, asked = 0, atEnd = false;
+const search = (now) => {
+  if (asked >= queries.length || !filterPanel(queries[asked])) return false;
+  asked++;
+  searched = filtering = true;
+  searchedAt = now;
+  return true;
+};
+const t0 = performance.now();
+for (let i = 0; i < 2000 && !(btn instanceof Element); i++) {
+  if (i > 0) await sleep(50);
+  if (Date.now() >= lookBy) break;
+  btn = rowButton();
+  if (btn === "ambiguous") break;
+  seen = seen || btn !== "no panel";
+  const now = performance.now() - t0;
+  if (btn === "no panel" && now - hovered >= 200) { // open it, or again where it closed; clicked once at 2 s, as a press would
+    if (now >= 2000 && !clicked) {
+      clicked = true;
+      if (typeof icon.click === "function") icon.click();
+      else icon.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+    } else trigger(icon);
+    hovered = now;
+  }
+  if (btn !== "not listed") continue;
+  if (listedAt < 0) listedAt = now;
+  if (filtering) {
+    if (now - searchedAt < searchWait) {
+      if (now - scrolled >= 150) { scrolled = now; scrollOn(); }
+      continue;
+    }
+    if (search(now)) continue;
+    filtering = false;
+    filterPanel('');
+    stuckAt = 0;
+    scrolled = now;
+    continue;
+  }
+  if (!searched && !noSearch && (screens >= 2 || stuckAt || now - listedAt >= searchAfter || Date.now() >= lookBy - searchWait)) {
+    if (search(now)) continue;
+    noSearch = true;
+  }
+  if (now - scrolled >= 150) {
+    scrolled = now;
+    if (scrollOn()) { stuckAt = 0; screens++; }
+    else if (!stuckAt) stuckAt = now;
+    else if (now - stuckAt > 2000) { atEnd = true; break; }
+  }
+}
+if (!(btn instanceof Element)) {
+  if (filtering) filterPanel('');
+  if (!seen) return {reply: "分享面板没打开"};
+  if (btn === "ambiguous") return {reply: "抖音分享面板中有多个同名对象，无法确认收件人"};
+  const how = ["面板列出 " + rowsSeen + " 行可分享", searched ? "已按名字搜索（" + queries.slice(0, asked).map(q => "「" + q + "」").join("、") + "）" : noSearch ? "没有可用的搜索框" : "没来得及搜索"];
+  if (atEnd) how.push("已滚到列表底");
+  if (namesSeen) how.push(namesSeen + " 处同名但没对上可分享的行");
+  if (Date.now() >= lookBy) how.push("网页太慢，到时间没找到，没有发出");
+  return {reply: "抖音网页分享面板未找到可分享的" + (groupID ? "群聊" : "好友") + "「" + name + "」（" + how.join("，") + "）"};
+}
+btn.click();
+for (let i = 0; i < 200 && window.__mdShare === undefined && Date.now() < deadline; i++) await sleep(100);
+if (filtering) filterPanel('');
+return window.__mdShare || { clicked: true, reply: "点了分享，没等到发送的回执" };
+`
+
+// DeleteDanmaku takes back a bullet comment of the user's own, by its ID,
+// as the web page's menu on it does (user_type 1: its sender).
+func (c *Client) DeleteDanmaku(danmakuID string) error {
+	q := url.Values{"app_name": {"aweme"}, "format": {"json"}, "user_type": {"1"}, "danmaku_id": {danmakuID}}
+	return c.post("/aweme/v1/web/danmaku/delete_v2/", q.Encode(), "", form)
+}
+
+// DanmakuRef is a bullet comment as its sender may take it back.
+type DanmakuRef struct {
+	ID, Text string
+	At       time.Duration
+}
+
+// MyDanmaku finds the bullet comments the user (uid, User.UID) left on the
+// video with the given ID, of length dur, reading it 32 seconds at a time.
+func (c *Client) MyDanmaku(id, uid string, dur time.Duration) ([]DanmakuRef, error) {
+	var out []DanmakuRef
+	for from := time.Duration(0); from < dur; from += 32 * time.Second {
+		var r struct {
+			status
+			List []struct {
+				ID     string `json:"danmaku_id"`
+				User   string `json:"user_id"`
+				Text   string
+				Offset int64 `json:"offset_time"`
+			} `json:"danmaku_list"`
+		}
+		q := fmt.Sprintf("format=json&group_id=%s&item_id=%s&start_time=%d&end_time=%d", id, id, from.Milliseconds(), (from + 32*time.Second).Milliseconds())
+		if err := c.getJSON("/aweme/v1/web/danmaku/get_v2/", q, &r); err != nil {
+			return out, err
+		}
+		for _, d := range r.List {
+			if d.User == uid {
+				out = append(out, DanmakuRef{d.ID, d.Text, time.Duration(d.Offset) * time.Millisecond})
+			}
+		}
+	}
+	return out, nil
 }

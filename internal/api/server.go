@@ -37,6 +37,28 @@ type Backend interface {
 	OpenLogin() error
 	RefreshGuard() error
 	IdentityReport() dy.IdentityReport
+
+	Collected() ([]dy.Video, error)
+	CollectFolders() ([]dy.CollectFolder, error)
+	CreateCollectFolder(name string, public bool) (dy.CollectFolder, error)
+	PutInCollectFolder(videoID, folderID, folderName string, selected []string) error
+	CollectedMixes() ([]dy.CollectedMix, error)
+	MixVideos(mixID string) ([]dy.Video, error)
+	WatchLater() ([]dy.Video, error)
+	History() ([]dy.Video, error)
+	Liked(secUID string) ([]dy.Video, error)
+	Posts(secUID string) ([]dy.Video, error)
+	FollowFeed() ([]dy.Video, error)
+	FriendFeed() ([]dy.Video, error)
+	Notices() ([]dy.Notice, error)
+	Unread() (int, error)
+	MarkNotInterested(id string) error
+	SetRecommended(id string, on bool) error
+
+	Chats() ([]dy.Chat, error)
+	SendDirectMessage(chatID, text string) (dy.Message, error)
+	ShareFriends() ([]dy.Sharee, error)
+	ShareVideo(videoID, targetID string, dry bool) error
 }
 
 // Server is the HTTP API.
@@ -70,6 +92,28 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/douyin/session/sync", s.auth(s.sessionSync))
 	mux.HandleFunc("POST /v1/douyin/guard/refresh", s.auth(s.guardRefresh))
 	mux.HandleFunc("GET /v1/douyin/identity", s.auth(s.identity))
+
+	mux.HandleFunc("GET /v1/douyin/collected", s.auth(s.collected))
+	mux.HandleFunc("GET /v1/douyin/collect-folders", s.auth(s.collectFolders))
+	mux.HandleFunc("POST /v1/douyin/collect-folders", s.auth(s.createCollectFolder))
+	mux.HandleFunc("POST /v1/douyin/collect-folders/move", s.auth(s.moveToCollectFolder))
+	mux.HandleFunc("GET /v1/douyin/mixes", s.auth(s.mixes))
+	mux.HandleFunc("GET /v1/douyin/mix/videos", s.auth(s.mixVideos))
+	mux.HandleFunc("GET /v1/douyin/watch-later", s.auth(s.watchLaterList))
+	mux.HandleFunc("GET /v1/douyin/history", s.auth(s.history))
+	mux.HandleFunc("GET /v1/douyin/liked", s.auth(s.liked))
+	mux.HandleFunc("GET /v1/douyin/posts", s.auth(s.posts))
+	mux.HandleFunc("GET /v1/douyin/follow-feed", s.auth(s.followFeed))
+	mux.HandleFunc("GET /v1/douyin/friend-feed", s.auth(s.friendFeed))
+	mux.HandleFunc("GET /v1/douyin/notices", s.auth(s.notices))
+	mux.HandleFunc("GET /v1/douyin/unread", s.auth(s.unread))
+	mux.HandleFunc("POST /v1/douyin/not-interested", s.auth(s.notInterested))
+	mux.HandleFunc("POST /v1/douyin/recommend", s.auth(s.recommend))
+
+	mux.HandleFunc("GET /v1/douyin/im/chats", s.auth(s.imChats))
+	mux.HandleFunc("POST /v1/douyin/im/send", s.auth(s.imSend))
+	mux.HandleFunc("GET /v1/douyin/im/share-friends", s.auth(s.imShareFriends))
+	mux.HandleFunc("POST /v1/douyin/im/share", s.auth(s.imShare))
 	return mux
 }
 
@@ -368,6 +412,207 @@ func (s *Server) sessionSync(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) identity(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.Backend.IdentityReport())
+}
+
+func (s *Server) collected(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.Collected()
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) collectFolders(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		fs, err := s.Backend.CollectFolders()
+		return map[string]any{"items": fs}, err
+	})
+}
+
+func (s *Server) createCollectFolder(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Name   string `json:"name"`
+		Public bool   `json:"public"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if strings.TrimSpace(b.Name) == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "name required")
+		return
+	}
+	s.write(w, r, func() (any, error) { return s.Backend.CreateCollectFolder(b.Name, b.Public) })
+}
+
+func (s *Server) moveToCollectFolder(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		VideoID    string   `json:"video_id"`
+		FolderID   string   `json:"folder_id"`
+		FolderName string   `json:"folder_name"`
+		Selected   []string `json:"selected"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.VideoID == "" || b.FolderID == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "video_id and folder_id required")
+		return
+	}
+	s.write(w, r, func() (any, error) {
+		return map[string]any{"ok": true}, s.Backend.PutInCollectFolder(b.VideoID, b.FolderID, b.FolderName, b.Selected)
+	})
+}
+
+func (s *Server) mixes(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		ms, err := s.Backend.CollectedMixes()
+		return map[string]any{"items": ms}, err
+	})
+}
+
+func (s *Server) mixVideos(w http.ResponseWriter, r *http.Request) {
+	mixID := r.URL.Query().Get("mix_id")
+	if mixID == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "mix_id required")
+		return
+	}
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.MixVideos(mixID)
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) watchLaterList(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.WatchLater()
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) history(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.History()
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) liked(w http.ResponseWriter, r *http.Request) {
+	sec := r.URL.Query().Get("sec_uid")
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.Liked(sec)
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) posts(w http.ResponseWriter, r *http.Request) {
+	sec := r.URL.Query().Get("sec_uid")
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.Posts(sec)
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) followFeed(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.FollowFeed()
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) friendFeed(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.FriendFeed()
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) notices(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		ns, err := s.Backend.Notices()
+		return map[string]any{"items": ns}, err
+	})
+}
+
+func (s *Server) unread(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		n, err := s.Backend.Unread()
+		return map[string]any{"unread": n}, err
+	})
+}
+
+func (s *Server) notInterested(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		ID string `json:"id"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.ID == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id required")
+		return
+	}
+	s.write(w, r, func() (any, error) { return map[string]any{"ok": true}, s.Backend.MarkNotInterested(b.ID) })
+}
+
+func (s *Server) recommend(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		ID string `json:"id"`
+		On *bool  `json:"on"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.ID == "" || b.On == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id and on required")
+		return
+	}
+	s.write(w, r, func() (any, error) { return map[string]any{"ok": true}, s.Backend.SetRecommended(b.ID, *b.On) })
+}
+
+func (s *Server) imChats(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		cs, err := s.Backend.Chats()
+		return map[string]any{"items": cs}, err
+	})
+}
+
+func (s *Server) imSend(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		ChatID string `json:"chat_id"`
+		Text   string `json:"text"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.ChatID == "" || strings.TrimSpace(b.Text) == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "chat_id and text required")
+		return
+	}
+	s.write(w, r, func() (any, error) { return s.Backend.SendDirectMessage(b.ChatID, b.Text) })
+}
+
+func (s *Server) imShareFriends(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		fs, err := s.Backend.ShareFriends()
+		return map[string]any{"items": fs}, err
+	})
+}
+
+func (s *Server) imShare(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		VideoID  string `json:"video_id"`
+		TargetID string `json:"target_id"`
+		Dry      bool   `json:"dry"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.VideoID == "" || b.TargetID == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "video_id and target_id required")
+		return
+	}
+	s.write(w, r, func() (any, error) {
+		return map[string]any{"ok": true}, s.Backend.ShareVideo(b.VideoID, b.TargetID, b.Dry)
+	})
 }
 
 func (s *Server) guardRefresh(w http.ResponseWriter, _ *http.Request) {

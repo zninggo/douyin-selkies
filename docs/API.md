@@ -63,8 +63,39 @@ Base: `http://127.0.0.1:8790`（容器内 `0.0.0.0:8790`，宿主映射默认只
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/v1/douyin/login/open` | 让页面打开抖音登录页；扫码/验证在 Selkies 桌面里做 |
-| POST | `/v1/douyin/session/sync` | 把页面 cookie 落盘并重载客户端；`{"ok":true,"signedIn":bool}` |
+| POST | `/v1/douyin/session/sync` | 把页面 cookie 落盘并重载客户端，同时刷新浏览器档案；返回 `{"ok":true,"signedIn":bool,"consistent":bool,"software_renderer":bool,"identity_issues":[...]}` |
 | POST | `/v1/douyin/guard/refresh` | 从页面 localStorage 刷新 ticket-guard 素材 |
+| GET | `/v1/douyin/identity` | 返回当前实采浏览器档案、一致性校验问题与软渲染（SwiftShader 等）标记 |
+
+## 收藏 / 播放列表 / 个人内容
+
+| 方法 | 路径 | 参数 / Body | 说明 |
+|---|---|---|---|
+| GET | `/v1/douyin/collected` | — | 收藏视频列表（第一页） |
+| GET | `/v1/douyin/collect-folders` | — | 全部收藏夹 |
+| POST | `/v1/douyin/collect-folders` | `{"name":"","public":false}` | 新建收藏夹（走写限流） |
+| POST | `/v1/douyin/collect-folders/move` | `{"video_id":"","folder_id":"","folder_name":"","selected":["..."]}` | 将作品加入/移动到收藏夹（走写限流） |
+| GET | `/v1/douyin/mixes` | — | 收藏的合集/播放列表（第一页） |
+| GET | `/v1/douyin/mix/videos` | `mix_id` | 指定合集/播放列表内视频（第一页） |
+| GET | `/v1/douyin/watch-later` | — | 稍后再看列表（第一页） |
+| GET | `/v1/douyin/history` | — | 观看历史（第一页） |
+| GET | `/v1/douyin/liked` | `sec_uid`（可选，默认自己） | 点赞列表（第一页） |
+| GET | `/v1/douyin/posts` | `sec_uid`（可选，默认自己） | 作品列表（第一页） |
+| GET | `/v1/douyin/follow-feed` | — | 关注动态（第一页） |
+| GET | `/v1/douyin/friend-feed` | — | 朋友动态（第一页） |
+| GET | `/v1/douyin/notices` | — | 通知列表（第一页，不标记已读） |
+| GET | `/v1/douyin/unread` | — | 未读通知数 |
+| POST | `/v1/douyin/not-interested` | `{"id":""}` | 标记不感兴趣（走写限流） |
+| POST | `/v1/douyin/recommend` | `{"id":"","on":true}` | 推荐 / 取消推荐（走写限流） |
+
+## 私信（IM）
+
+| 方法 | 路径 | 参数 / Body | 说明 |
+|---|---|---|---|
+| GET | `/v1/douyin/im/chats` | — | 会话列表与最近消息 |
+| POST | `/v1/douyin/im/send` | `{"chat_id":"","text":""}` | 发送文本私信（走写限流） |
+| GET | `/v1/douyin/im/share-friends` | — | 可分享好友/群聊列表 |
+| POST | `/v1/douyin/im/share` | `{"video_id":"","target_id":"","dry":false}` | 分享视频给好友/群聊（走写限流） |
 
 ## 限流默认值
 
