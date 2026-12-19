@@ -10,27 +10,23 @@ services:
     devices:
       - /dev/dri:/dev/dri
     ports:
-      - "${HTTP_PORT:-3000}:${SELKIES_PORT:-${CUSTOM_PORT:-3000}}"
-      - "${HTTPS_PORT:-3001}:${SELKIES_HTTPS_PORT:-${CUSTOM_HTTPS_PORT:-3001}}"
-      # API is bound to host loopback only by default; set API_TOKEN before exposing it.
+      # noVNC web desktop for manual login / captcha handling.
+      - "${NOVNC_PORT:-6080}:6080"
+      # API is bound to host loopback only by default; set DS_API_TOKEN before exposing it.
       - "127.0.0.1:${API_PORT:-8790}:8790"
     restart: unless-stopped
     shm_size: "${SHM_SIZE:-1gb}"
+    mem_limit: "${MEM_LIMIT:-2g}"
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
-      - TITLE=${TITLE:-Douyin-Selkies}
-      - CUSTOM_USER=${CUSTOM_USER:-abc}
       - PASSWORD=${PASSWORD:-}
-      - FILE__PASSWORD
-      - SELKIES_BASIC_AUTH_PASSWORD_FILE
-      - SELKIES_SUBFOLDER=${SELKIES_SUBFOLDER:-}
-      - SELKIES_PORT=${SELKIES_PORT:-}
-      - SELKIES_HTTPS_PORT=${SELKIES_HTTPS_PORT:-}
       - TZ=${TZ:-Asia/Shanghai}
       - LC_ALL=${LC_ALL:-zh_CN.UTF-8}
+      - NOVNC_PORT=6080
       - DS_DATA_DIR=/config/douyin
       - DS_API_TOKEN=${DS_API_TOKEN:-}
+      - DS_START_URL=${DS_START_URL:-https://www.douyin.com/user/self}
       # Pacing defaults (see internal/gate): writes >= 3 min apart + 0-10 min
       # random jitter, <=4/hour and <=30/day; reads >= 1.2 s apart, <=40/min.
       - DS_WRITE_MIN_INTERVAL=${DS_WRITE_MIN_INTERVAL:-3m}

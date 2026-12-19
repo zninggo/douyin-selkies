@@ -82,18 +82,10 @@ func (w *Web) connect(ctx context.Context) (*cdp, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := c.call(ctx, "Page.enable", nil, nil); err != nil {
-		c.close()
-		return nil, err
-	}
-	if err := c.call(ctx, "Runtime.enable", nil, nil); err != nil {
-		c.close()
-		return nil, err
-	}
-	if err := c.call(ctx, "Network.enable", nil, nil); err != nil {
-		c.close()
-		return nil, err
-	}
+	// Do not enable Page/Runtime/Network event domains unless we need event
+	// streams: Runtime.enable in particular leaves side effects anti-bot
+	// scripts probe for, while Runtime.evaluate, Page.navigate, and
+	// Network.getAllCookies all work without enabling those domains.
 	w.cdp = c
 	return c, nil
 }

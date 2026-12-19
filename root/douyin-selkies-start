@@ -1,42 +1,18 @@
 #!/bin/bash
 set -eu
 
-# Entrypoint: prepare the Selkies session user and hand over to the base
-# image's entrypoint. Application start happens in /scripts/start.sh, which
-# the Openbox autostart runs once the X display is up.
-
-for flag in HARDEN_DESKTOP HARDEN_OPENBOX HARDEN_KEYBINDS DISABLE_OPEN_TOOLS DISABLE_SUDO DISABLE_TERMINALS DISABLE_CLOSE_BUTTON DISABLE_MOUSE_BUTTONS; do
-    setting=${!flag:-false}
-    case ${setting,,} in
-        true|1) echo "douyin-selkies: $flag is not supported; configure Selkies access restrictions instead." >&2; exit 1 ;;
-    esac
-done
-
-[[ -n ${PASSWORD:-} ]] || unset PASSWORD
-[[ -n ${SELKIES_BASIC_AUTH_PASSWORD:-} ]] || unset SELKIES_BASIC_AUTH_PASSWORD
-if [[ -z ${SELKIES_BASIC_AUTH_PASSWORD:-${PASSWORD:-}} && -z ${SELKIES_BASIC_AUTH_PASSWORD_FILE:-} ]]; then
-    [[ -n ${FILE__PASSWORD:-} ]] || { echo "douyin-selkies: set PASSWORD for web access." >&2; exit 1; }
-    [[ -f $FILE__PASSWORD && -r $FILE__PASSWORD ]] || { echo "douyin-selkies: cannot read FILE__PASSWORD." >&2; exit 1; }
-    SELKIES_BASIC_AUTH_PASSWORD=$(<"$FILE__PASSWORD")
-    [[ -n $SELKIES_BASIC_AUTH_PASSWORD ]] || { echo "douyin-selkies: FILE__PASSWORD is empty." >&2; exit 1; }
-    export SELKIES_BASIC_AUTH_PASSWORD
-fi
-export SELKIES_ENABLE_BASIC_AUTH=true
-export CUSTOM_USER="${CUSTOM_USER:-abc}"
-export SELKIES_UI_TITLE="${SELKIES_UI_TITLE:-${TITLE:-Douyin-Selkies}}"
-export SELKIES_SUBFOLDER="${SELKIES_SUBFOLDER:-${SUBFOLDER:-/}}"
-export SELKIES_PORT="${SELKIES_PORT:-${CUSTOM_PORT:-3000}}"
-export SELKIES_HTTPS_PORT="${SELKIES_HTTPS_PORT:-${CUSTOM_HTTPS_PORT:-3001}}"
+export DISPLAY="${DISPLAY:-:20}"
 export DS_DATA_DIR="${DS_DATA_DIR:-/config/douyin}"
 export DS_LISTEN="${DS_LISTEN:-0.0.0.0:8790}"
 export DS_CDP_URL="${DS_CDP_URL:-http://127.0.0.1:9222}"
+export NOVNC_PORT="${NOVNC_PORT:-6080}"
+export HOME="${HOME:-/config}"
 
+# Drop to PUID:PGID while preserving supplementary groups and adding the owning
+# GIDs of passed-through /dev/dri nodes so Chrome gets hardware WebGL.
 if (( EUID == 0 )); then
     uid=${PUID:-1000}
     gid=${PGID:-1000}
-    # Preserve supplementary groups (e.g. from docker group_add) and add the
-    # owning GIDs of any passed-through /dev/dri nodes so Chrome can use the GPU
-    # instead of falling back to SwiftShader.
     extra_groups=()
     add_group() {
         local g=$1 existing
@@ -53,23 +29,91 @@ if (( EUID == 0 )); then
         [[ -e $dev ]] || continue
         add_group "$(stat -c '%g' "$dev" 2>/dev/null || true)"
     done
+    mkdir -p "$DS_DATA_DIR" /config/chrome-profile
+    chown "$uid:$gid" /config "$DS_DATA_DIR" /config/chrome-profile 2>/dev/null || true
     if (( ${#extra_groups[@]} > 0 )); then
         grp_csv=$(IFS=,; echo "${extra_groups[*]}")
-        session=(setpriv --reuid="$uid" --regid="$gid" --groups="$grp_csv")
+        exec setpriv --reuid="$uid" --regid="$gid" --groups="$grp_csv" /douyin-selkies-start "$@"
     else
-        session=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+        exec setpriv --reuid="$uid" --regid="$gid" --clear-groups /douyin-selkies-start "$@"
     fi
-else
-    session=()
 fi
 
-"${session[@]}" mkdir -p "$DS_DATA_DIR" /config/chrome-profile /config/.config/openbox
-if [[ ! -f /config/.config/openbox/autostart && -f /defaults/autostart ]]; then
-    "${session[@]}" cp /defaults/autostart /config/.config/openbox/autostart
-fi
+mkdir -p "$DS_DATA_DIR" /config/chrome-profile
 if [[ ! -w /config || ! -w "$DS_DATA_DIR" ]]; then
-    echo "douyin-selkies: $DS_DATA_DIR must be writable by the session user (PUID:PGID)." >&2
+    echo "douyin-selkies: $DS_DATA_DIR must be writable by the session user." >&2
     exit 1
 fi
 
-exec "${session[@]}" /etc/container-entrypoint.sh "$@"
+# Clean stale locks left behind across container recreates.
+mkdir -pm1777 /tmp/.X11-unix /tmp/.ICE-unix 2>/dev/null || true
+rm -f /tmp/.X20-lock /tmp/.X11-unix/X20 \
+      /config/chrome-profile/SingletonLock \
+      /config/chrome-profile/SingletonCookie \
+      /config/chrome-profile/SingletonSocket
+
+# 1) Minimal virtual display + window manager.
+# Prefer the copied glamor/DRI3 Xvfb so Chrome gets real /dev/dri GPU WebGL
+# without carrying the rest of the Selkies desktop stack.
+xvfb_bin=/usr/local/bin/Xvfb-glamor
+[[ -x $xvfb_bin ]] || xvfb_bin=Xvfb
+xvfb_args=("$DISPLAY" -xkbdir /usr/share/X11/xkb +extension COMPOSITE +extension DAMAGE +extension GLX +extension RANDR +extension RENDER +extension MIT-SHM +extension XFIXES +extension XTEST +render -nolisten tcp -s 0 -dpms)
+dri_node=""
+for node in /dev/dri/renderD*; do
+    [[ -e $node ]] && { dri_node="$node"; break; }
+done
+if [[ $xvfb_bin == /usr/local/bin/Xvfb-glamor && -n $dri_node ]]; then
+    xvfb_args+=(-glamor -dri "$dri_node")
+else
+    xvfb_args+=(-screen 0 1920x1080x24)
+fi
+"$xvfb_bin" "${xvfb_args[@]}" >/tmp/xvfb.log 2>&1 &
+XVFB_PID=$!
+for _ in $(seq 1 50); do
+    [[ -S /tmp/.X11-unix/X20 ]] && break
+    sleep 0.1
+done
+xrandr --display "$DISPLAY" --fb 1920x1080 >/dev/null 2>&1 || true
+openbox >/tmp/openbox.log 2>&1 &
+OPENBOX_PID=$!
+
+# 2) VNC + noVNC web gateway (only encodes frames while a client is connected).
+vnc_args=(-display "$DISPLAY" -forever -shared -rfbport 5900 -localhost -noxdamage)
+if [[ -n "${PASSWORD:-}" ]]; then
+    mkdir -p /tmp/vnc
+    x11vnc -storepasswd "$PASSWORD" /tmp/vnc/passwd >/dev/null 2>&1
+    vnc_args+=(-rfbauth /tmp/vnc/passwd)
+else
+    echo "douyin-selkies: WARNING: PASSWORD not set; noVNC has no VNC password." >&2
+    vnc_args+=(-nopw)
+fi
+x11vnc "${vnc_args[@]}" >/tmp/x11vnc.log 2>&1 &
+VNC_PID=$!
+websockify --web=/usr/share/novnc "0.0.0.0:${NOVNC_PORT}" 127.0.0.1:5900 >/tmp/novnc.log 2>&1 &
+WS_PID=$!
+
+# 3) Real Google Chrome with GPU check.
+if ls /dev/dri/renderD* >/dev/null 2>&1; then
+    echo "[gpu] detected render node(s): $(ls /dev/dri/renderD* | tr '\n' ' ')" >/tmp/chrome.log
+else
+    echo "[gpu] warn: no /dev/dri/renderD* found; Chrome will likely fall back to SwiftShader software rendering" >/tmp/chrome.log
+fi
+/usr/bin/google-chrome-stable \
+    --no-sandbox --no-first-run --disable-dev-shm-usage \
+    --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
+    --user-data-dir=/config/chrome-profile \
+    --window-size=1920,1080 --window-position=0,0 \
+    --lang=zh-CN --force-device-scale-factor=1 \
+    "${DS_START_URL:-https://www.douyin.com/user/self}" >>/tmp/chrome.log 2>&1 &
+CHROME_PID=$!
+
+cleanup() {
+    kill "$CHROME_PID" "$WS_PID" "$VNC_PID" "$OPENBOX_PID" "$XVFB_PID" 2>/dev/null || true
+    wait 2>/dev/null || true
+}
+trap cleanup TERM INT EXIT
+
+# 4) Run the Go API in the foreground (it refreshes browser identity asynchronously).
+/usr/local/bin/douyin-selkies "$@" &
+API_PID=$!
+wait "$API_PID"

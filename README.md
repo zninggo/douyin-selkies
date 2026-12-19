@@ -1,6 +1,6 @@
 # douyin-selkies
 
-把抖音网页端放进 Docker 容器，用 Selkies 从浏览器访问，同时提供一个带限流的 HTTP API 来读写当前登录的账号。适合把账号放在 NAS 或服务器上长期挂着，让程序或 AI Agent 调接口操作，需要扫码或过验证码时再打开串流画面手动处理。
+把抖音网页端放进轻量 Docker 容器（`Xvfb + openbox + x11vnc + noVNC`），同时提供一个带限流的 HTTP API 来读写当前登录的账号。适合把账号放在 NAS 或服务器上长期挂着，让程序或 AI Agent 调接口操作，需要扫码或过验证码时再打开 noVNC 画面手动处理。
 
 [![CI](https://github.com/zninggo/douyin-selkies/actions/workflows/ci.yml/badge.svg)](https://github.com/zninggo/douyin-selkies/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -22,14 +22,14 @@ cp .env.example .env    # 设 PASSWORD 和 DS_API_TOKEN
 docker compose up -d --build
 ```
 
-打开 `https://localhost:3001`，在 Selkies 桌面的 Chrome 里登录抖音，然后：
+打开 `http://localhost:6080/vnc.html`，在 noVNC 桌面的 Chrome 里登录抖音，然后：
 
 ```bash
 curl -X POST -H "Authorization: Bearer $DS_API_TOKEN" http://127.0.0.1:8790/v1/douyin/session/sync
 curl -H "Authorization: Bearer $DS_API_TOKEN" http://127.0.0.1:8790/v1/douyin/feed
 ```
 
-端口 3000/3001 是 Selkies，8790 是 API（宿主只绑 127.0.0.1）。
+端口 `6080` 是 noVNC 桌面，`8790` 是 API（宿主默认只绑 `127.0.0.1`）。防风控实践整理见 [docs/ANTI-RISK-NOTES.md](docs/ANTI-RISK-NOTES.md)。
 
 ## 接口
 
