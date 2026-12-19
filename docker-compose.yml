@@ -26,7 +26,7 @@ services:
       - NOVNC_PORT=6080
       - DS_DATA_DIR=/config/douyin
       - DS_API_TOKEN=${DS_API_TOKEN:-}
-      - DS_START_URL=${DS_START_URL:-https://www.douyin.com/user/self}
+      - DS_START_URL=${DS_START_URL:-about:blank}
       # Pacing defaults (see internal/gate): writes >= 3 min apart + 0-10 min
       # random jitter, <=4/hour and <=30/day; reads >= 1.2 s apart, <=40/min.
       - DS_WRITE_MIN_INTERVAL=${DS_WRITE_MIN_INTERVAL:-3m}

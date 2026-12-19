@@ -114,11 +114,20 @@ func existingOrNewTab(ctx context.Context, base string) (string, error) {
 }
 
 // Eval implements dy.Web: runs js once the page's scripts are up and returns
-// the JSON of what it returned.
+// the JSON of what it returned. If the tab is parked on about:blank to stay
+// idle, it navigates to douyin.com first.
 func (w *Web) Eval(ctx context.Context, js string) ([]byte, error) {
 	c, err := w.connect(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if raw, err := c.evaluate(ctx, `return location.href`); err == nil {
+		cur := strings.Trim(string(raw), `"`)
+		if !strings.Contains(cur, "douyin.com") {
+			if err := w.Load(ctx, "https://www.douyin.com/", false); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := w.ensureReady(ctx, c); err != nil {
 		return nil, err
@@ -230,13 +239,12 @@ func (w *Web) Cookies() ([]dy.Cookie, error) {
 }
 
 // Identity reads the page's real browser identity, so Go-side requests,
-// headers, and a_bogus can match the page that signs writes.
+// headers, and a_bogus can match the page that signs writes. It works on
+// about:blank too, so startup can capture hardware/GPU traits without loading
+// douyin.com until actually needed.
 func (w *Web) Identity(ctx context.Context) (dy.DeviceIdentity, error) {
 	c, err := w.connect(ctx)
 	if err != nil {
-		return dy.DeviceIdentity{}, err
-	}
-	if err := w.ensureReady(ctx, c); err != nil {
 		return dy.DeviceIdentity{}, err
 	}
 	raw, err := c.evaluate(ctx, `

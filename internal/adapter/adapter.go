@@ -33,11 +33,16 @@ func New(configDir string, web *browser.Web) (*Adapter, error) {
 }
 
 // applyIdentity loads any persisted browser identity immediately so the API
-// starts without blocking on Chrome/bdms readiness, then refreshes from the
-// live page in the background until it succeeds.
+// starts without blocking on Chrome/bdms readiness. When Chrome stays idle on
+// about:blank and a measured page identity already exists on disk, we keep it
+// idle instead of waking Douyin just to re-read the same machine profile.
 func applyIdentity(c *dy.Client, configDir string, web *browser.Web) {
 	if id, err := loadIdentity(configDir); err == nil {
 		c.SetDeviceIdentity(id)
+		if id.Source == "page" {
+			logIdentityReport(c.IdentityReport())
+			return
+		}
 	}
 	go func() {
 		for i := 0; i < 10; i++ {

@@ -104,7 +104,7 @@ fi
     --user-data-dir=/config/chrome-profile \
     --window-size=1920,1080 --window-position=0,0 \
     --lang=zh-CN --force-device-scale-factor=1 \
-    "${DS_START_URL:-https://www.douyin.com/user/self}" >>/tmp/chrome.log 2>&1 &
+    "${DS_START_URL:-about:blank}" >>/tmp/chrome.log 2>&1 &
 CHROME_PID=$!
 
 cleanup() {
