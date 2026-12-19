@@ -6,6 +6,9 @@ export DS_DATA_DIR="${DS_DATA_DIR:-/config/douyin}"
 export DS_LISTEN="${DS_LISTEN:-0.0.0.0:8790}"
 export DS_CDP_URL="${DS_CDP_URL:-http://127.0.0.1:9222}"
 
+# Clear stale Singleton* locks left behind when the container is recreated with a new hostname.
+rm -f /config/chrome-profile/SingletonLock /config/chrome-profile/SingletonCookie /config/chrome-profile/SingletonSocket
+
 # Check for a DRI render node so operators know whether Chrome gets hardware
 # WebGL or is likely to fall back to SwiftShader software rendering.
 if ls /dev/dri/renderD* >/dev/null 2>&1; then
