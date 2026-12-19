@@ -1,0 +1,21 @@
+# credentials / runtime state
+/config/
+/data/
+.env
+.env.*
+!.env.example
+cookies.json
+device.json
+guard.json
+accounts/
+chrome-profile/
+*.pem
+*.key
+
+# build artifacts / logs
+/douyin-selkies
+*.exe
+*.log
+*.tgz
+
+.DS_Store

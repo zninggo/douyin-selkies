@@ -1,0 +1,397 @@
+// Package api exposes the Douyin read/write surface over HTTP for agents.
+// Every call is paced by internal/gate; writes are additionally serialized
+// and tripped on risk signals.
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/zninggo/douyin-selkies/internal/dy"
+	"github.com/zninggo/douyin-selkies/internal/gate"
+)
+
+// Backend is the subset of *dy.Client the API uses. A fake implements it in tests.
+type Backend interface {
+	SignedIn() bool
+	Feed() ([]dy.Video, error)
+	Video(id string) (dy.Video, error)
+	Profile(secUID string) (dy.User, error)
+	Self() (dy.User, error)
+	Comments(videoID string) ([]dy.Comment, error)
+
+	SetLiked(id string, on bool) error
+	SetSaved(id string, awemeType int, on bool) error
+	SetFollowed(uid string, on bool) (int, error)
+	SetWatchLater(id string, on bool) error
+	SetCommentLiked(videoID, cid string, reply, on bool) error
+	PublishComment(videoID, text string) (dy.Comment, error)
+
+	SyncFromPage() error
+	OpenLogin() error
+	RefreshGuard() error
+	IdentityReport() dy.IdentityReport
+}
+
+// Server is the HTTP API.
+type Server struct {
+	Backend Backend
+	Gate    *gate.Gate
+	Token   string
+}
+
+// Handler builds the mux.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.health)
+	mux.HandleFunc("GET /v1/gate/status", s.auth(s.gateStatus))
+	mux.HandleFunc("POST /v1/gate/reset", s.auth(s.gateReset))
+
+	mux.HandleFunc("GET /v1/douyin/feed", s.auth(s.feed))
+	mux.HandleFunc("GET /v1/douyin/video", s.auth(s.video))
+	mux.HandleFunc("GET /v1/douyin/profile", s.auth(s.profile))
+	mux.HandleFunc("GET /v1/douyin/self", s.auth(s.self))
+	mux.HandleFunc("GET /v1/douyin/comments", s.auth(s.comments))
+
+	mux.HandleFunc("POST /v1/douyin/like", s.auth(s.like))
+	mux.HandleFunc("POST /v1/douyin/favorite", s.auth(s.favorite))
+	mux.HandleFunc("POST /v1/douyin/follow", s.auth(s.follow))
+	mux.HandleFunc("POST /v1/douyin/watch-later", s.auth(s.watchLater))
+	mux.HandleFunc("POST /v1/douyin/comment-like", s.auth(s.commentLike))
+	mux.HandleFunc("POST /v1/douyin/comment", s.auth(s.comment))
+
+	mux.HandleFunc("POST /v1/douyin/login/open", s.auth(s.loginOpen))
+	mux.HandleFunc("POST /v1/douyin/session/sync", s.auth(s.sessionSync))
+	mux.HandleFunc("POST /v1/douyin/guard/refresh", s.auth(s.guardRefresh))
+	mux.HandleFunc("GET /v1/douyin/identity", s.auth(s.identity))
+	return mux
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.Token != "" {
+			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) != 1 {
+				writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, kind, msg string) {
+	writeJSON(w, code, map[string]any{"error": kind, "message": msg})
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return false
+	}
+	return true
+}
+
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	open, why, until := s.Gate.Breaker()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"signedIn": s.Backend.SignedIn(),
+		"breaker":  map[string]any{"open": open, "reason": why, "until": until},
+	})
+}
+
+func (s *Server) gateStatus(w http.ResponseWriter, _ *http.Request) {
+	open, why, until := s.Gate.Breaker()
+	writeJSON(w, http.StatusOK, map[string]any{"open": open, "reason": why, "until": until})
+}
+
+func (s *Server) gateReset(w http.ResponseWriter, _ *http.Request) {
+	s.Gate.Reset()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) read(w http.ResponseWriter, r *http.Request, fn func() (any, error)) {
+	var out any
+	err := s.Gate.DoRead(r.Context(), func() error {
+		var e error
+		out, e = fn()
+		return e
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "upstream", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) write(w http.ResponseWriter, r *http.Request, fn func() (any, error)) {
+	var out any
+	err := s.Gate.DoWrite(r.Context(), func() error {
+		var e error
+		out, e = fn()
+		return e
+	})
+	if err != nil {
+		code := http.StatusBadGateway
+		if errors.Is(err, gate.ErrBreakerOpen) {
+			code = http.StatusServiceUnavailable
+		}
+		writeErr(w, code, "write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type videoSummary struct {
+	ID       string `json:"id"`
+	Desc     string `json:"desc"`
+	Author   string `json:"author"`
+	AuthorID string `json:"author_id"`
+	Duration string `json:"duration"`
+	Likes    int    `json:"likes"`
+	Comments int    `json:"comments"`
+	Collects int    `json:"collects"`
+	Shares   int    `json:"shares"`
+	PlayURL  string `json:"play_url,omitempty"`
+}
+
+func summarize(v dy.Video) videoSummary {
+	return videoSummary{ID: v.ID, Desc: v.Desc, Author: v.Author, AuthorID: v.AuthorID,
+		Duration: v.Duration.String(), Likes: v.Likes, Comments: v.Comments,
+		Collects: v.Collects, Shares: v.Shares, PlayURL: v.PlayURL}
+}
+
+func summarizeAll(vs []dy.Video) []videoSummary {
+	out := make([]videoSummary, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, summarize(v))
+	}
+	return out
+}
+
+func (s *Server) feed(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) {
+		vs, err := s.Backend.Feed()
+		return map[string]any{"items": summarizeAll(vs)}, err
+	})
+}
+
+func (s *Server) video(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id required")
+		return
+	}
+	s.read(w, r, func() (any, error) {
+		v, err := s.Backend.Video(id)
+		return summarize(v), err
+	})
+}
+
+func (s *Server) profile(w http.ResponseWriter, r *http.Request) {
+	sec := r.URL.Query().Get("sec_uid")
+	if sec == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "sec_uid required")
+		return
+	}
+	s.read(w, r, func() (any, error) { return s.Backend.Profile(sec) })
+}
+
+func (s *Server) self(w http.ResponseWriter, r *http.Request) {
+	s.read(w, r, func() (any, error) { return s.Backend.Self() })
+}
+
+type commentSummary struct {
+	ID       string `json:"id"`
+	Text     string `json:"text"`
+	Author   string `json:"author"`
+	AuthorID string `json:"author_id"`
+	Likes    int    `json:"likes"`
+	Replies  int    `json:"replies"`
+}
+
+func summarizeComments(cs []dy.Comment) []commentSummary {
+	out := make([]commentSummary, 0, len(cs))
+	for _, c := range cs {
+		out = append(out, commentSummary{ID: c.ID, Text: c.Text, Author: c.Author, AuthorID: c.AuthorID, Likes: c.Likes, Replies: c.Replies})
+	}
+	return out
+}
+
+func (s *Server) comments(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id required")
+		return
+	}
+	s.read(w, r, func() (any, error) {
+		cs, err := s.Backend.Comments(id)
+		return map[string]any{"items": summarizeComments(cs)}, err
+	})
+}
+
+func (s *Server) like(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		ID string `json:"id"`
+		On *bool  `json:"on"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.ID == "" || b.On == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id and on required")
+		return
+	}
+	s.write(w, r, func() (any, error) { return map[string]any{"ok": true}, s.Backend.SetLiked(b.ID, *b.On) })
+}
+
+func (s *Server) favorite(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		ID        string `json:"id"`
+		AwemeType int    `json:"aweme_type"`
+		On        *bool  `json:"on"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.ID == "" || b.On == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id and on required")
+		return
+	}
+	s.write(w, r, func() (any, error) { return map[string]any{"ok": true}, s.Backend.SetSaved(b.ID, b.AwemeType, *b.On) })
+}
+
+func (s *Server) follow(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		UID string `json:"uid"`
+		On  *bool  `json:"on"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.UID == "" || b.On == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "uid and on required")
+		return
+	}
+	s.write(w, r, func() (any, error) {
+		status, err := s.Backend.SetFollowed(b.UID, *b.On)
+		return map[string]any{"follow_status": status}, err
+	})
+}
+
+func (s *Server) watchLater(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		ID string `json:"id"`
+		On *bool  `json:"on"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.ID == "" || b.On == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id and on required")
+		return
+	}
+	s.write(w, r, func() (any, error) { return map[string]any{"ok": true}, s.Backend.SetWatchLater(b.ID, *b.On) })
+}
+
+func (s *Server) commentLike(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		VideoID string `json:"video_id"`
+		CID     string `json:"cid"`
+		Reply   bool   `json:"reply"`
+		On      *bool  `json:"on"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.VideoID == "" || b.CID == "" || b.On == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "video_id, cid and on required")
+		return
+	}
+	s.write(w, r, func() (any, error) {
+		return map[string]any{"ok": true}, s.Backend.SetCommentLiked(b.VideoID, b.CID, b.Reply, *b.On)
+	})
+}
+
+func (s *Server) comment(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		VideoID string `json:"video_id"`
+		Text    string `json:"text"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if b.VideoID == "" || strings.TrimSpace(b.Text) == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "video_id and text required")
+		return
+	}
+	s.write(w, r, func() (any, error) {
+		c, err := s.Backend.PublishComment(b.VideoID, b.Text)
+		return map[string]any{"id": c.ID, "text": c.Text}, err
+	})
+}
+
+func (s *Server) loginOpen(w http.ResponseWriter, _ *http.Request) {
+	if err := s.Backend.OpenLogin(); err != nil {
+		writeErr(w, http.StatusBadGateway, "browser", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "hint": "扫码/验证请在串流桌面或浏览器里完成，随后调用 /v1/douyin/session/sync"})
+}
+
+func (s *Server) sessionSync(w http.ResponseWriter, _ *http.Request) {
+	if err := s.Backend.SyncFromPage(); err != nil {
+		writeErr(w, http.StatusBadGateway, "sync", err.Error())
+		return
+	}
+	rep := s.Backend.IdentityReport()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"signedIn":          s.Backend.SignedIn(),
+		"consistent":        rep.Consistent,
+		"software_renderer": rep.SoftwareRenderer,
+		"identity_issues":   rep.Issues,
+	})
+}
+
+func (s *Server) identity(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.Backend.IdentityReport())
+}
+
+func (s *Server) guardRefresh(w http.ResponseWriter, _ *http.Request) {
+	if err := s.Backend.RefreshGuard(); err != nil {
+		writeErr(w, http.StatusBadGateway, "guard", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// LogRequests wraps the mux with simple request logging.
+func LogRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+	})
+}
+
+// WithTimeout bounds a handler context.
+func WithTimeout(h http.HandlerFunc, d time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), d)
+		defer cancel()
+		h(w, r.WithContext(ctx))
+	}
+}

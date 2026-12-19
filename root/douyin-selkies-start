@@ -1,0 +1,75 @@
+#!/bin/bash
+set -eu
+
+# Entrypoint: prepare the Selkies session user and hand over to the base
+# image's entrypoint. Application start happens in /scripts/start.sh, which
+# the Openbox autostart runs once the X display is up.
+
+for flag in HARDEN_DESKTOP HARDEN_OPENBOX HARDEN_KEYBINDS DISABLE_OPEN_TOOLS DISABLE_SUDO DISABLE_TERMINALS DISABLE_CLOSE_BUTTON DISABLE_MOUSE_BUTTONS; do
+    setting=${!flag:-false}
+    case ${setting,,} in
+        true|1) echo "douyin-selkies: $flag is not supported; configure Selkies access restrictions instead." >&2; exit 1 ;;
+    esac
+done
+
+[[ -n ${PASSWORD:-} ]] || unset PASSWORD
+[[ -n ${SELKIES_BASIC_AUTH_PASSWORD:-} ]] || unset SELKIES_BASIC_AUTH_PASSWORD
+if [[ -z ${SELKIES_BASIC_AUTH_PASSWORD:-${PASSWORD:-}} && -z ${SELKIES_BASIC_AUTH_PASSWORD_FILE:-} ]]; then
+    [[ -n ${FILE__PASSWORD:-} ]] || { echo "douyin-selkies: set PASSWORD for web access." >&2; exit 1; }
+    [[ -f $FILE__PASSWORD && -r $FILE__PASSWORD ]] || { echo "douyin-selkies: cannot read FILE__PASSWORD." >&2; exit 1; }
+    SELKIES_BASIC_AUTH_PASSWORD=$(<"$FILE__PASSWORD")
+    [[ -n $SELKIES_BASIC_AUTH_PASSWORD ]] || { echo "douyin-selkies: FILE__PASSWORD is empty." >&2; exit 1; }
+    export SELKIES_BASIC_AUTH_PASSWORD
+fi
+export SELKIES_ENABLE_BASIC_AUTH=true
+export CUSTOM_USER="${CUSTOM_USER:-abc}"
+export SELKIES_UI_TITLE="${SELKIES_UI_TITLE:-${TITLE:-Douyin-Selkies}}"
+export SELKIES_SUBFOLDER="${SELKIES_SUBFOLDER:-${SUBFOLDER:-/}}"
+export SELKIES_PORT="${SELKIES_PORT:-${CUSTOM_PORT:-3000}}"
+export SELKIES_HTTPS_PORT="${SELKIES_HTTPS_PORT:-${CUSTOM_HTTPS_PORT:-3001}}"
+export DS_DATA_DIR="${DS_DATA_DIR:-/config/douyin}"
+export DS_LISTEN="${DS_LISTEN:-0.0.0.0:8790}"
+export DS_CDP_URL="${DS_CDP_URL:-http://127.0.0.1:9222}"
+
+if (( EUID == 0 )); then
+    uid=${PUID:-1000}
+    gid=${PGID:-1000}
+    # Preserve supplementary groups (e.g. from docker group_add) and add the
+    # owning GIDs of any passed-through /dev/dri nodes so Chrome can use the GPU
+    # instead of falling back to SwiftShader.
+    extra_groups=()
+    add_group() {
+        local g=$1 existing
+        [[ -n $g && $g != "$gid" ]] || return 0
+        for existing in "${extra_groups[@]}"; do
+            [[ $existing == "$g" ]] && return 0
+        done
+        extra_groups+=("$g")
+    }
+    for g in $(id -G); do
+        [[ $g != "0" ]] && add_group "$g"
+    done
+    for dev in /dev/dri/renderD* /dev/dri/card*; do
+        [[ -e $dev ]] || continue
+        add_group "$(stat -c '%g' "$dev" 2>/dev/null || true)"
+    done
+    if (( ${#extra_groups[@]} > 0 )); then
+        grp_csv=$(IFS=,; echo "${extra_groups[*]}")
+        session=(setpriv --reuid="$uid" --regid="$gid" --groups="$grp_csv")
+    else
+        session=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+    fi
+else
+    session=()
+fi
+
+"${session[@]}" mkdir -p "$DS_DATA_DIR" /config/chrome-profile /config/.config/openbox
+if [[ ! -f /config/.config/openbox/autostart && -f /defaults/autostart ]]; then
+    "${session[@]}" cp /defaults/autostart /config/.config/openbox/autostart
+fi
+if [[ ! -w /config || ! -w "$DS_DATA_DIR" ]]; then
+    echo "douyin-selkies: $DS_DATA_DIR must be writable by the session user (PUID:PGID)." >&2
+    exit 1
+fi
+
+exec "${session[@]}" /etc/container-entrypoint.sh "$@"
